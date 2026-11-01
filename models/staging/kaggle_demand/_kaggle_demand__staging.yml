@@ -37,6 +37,8 @@ models:
         description: >
           Parsed order date (local date the customer needed the product). NULL when the
           raw file has no date (11,239 rows) - those rows cannot join to monthly grains.
+      - name: order_date_raw
+        description: Verbatim source date text, for audit (tests/unparsed_dates.sql).
       - name: order_demand_signed
         description: Signed parsed demand; negatives are returns/corrections.
       - name: order_demand

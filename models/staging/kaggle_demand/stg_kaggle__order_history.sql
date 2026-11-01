@@ -10,6 +10,7 @@ parsed as (
             when order_date ~ '^[0-9]{4}/[0-9]{1,2}/[0-9]{1,2}$'
                 then to_date(order_date, 'YYYY/MM/DD')
         end as order_date,
+        order_date as order_date_raw,
         case
             when trim(order_demand) ~ '^\([0-9]+\)$'
                 then -1 * (substring(trim(order_demand) from 2 for length(trim(order_demand)) - 2))::bigint
@@ -25,6 +26,7 @@ select
     warehouse,
     product_category,
     order_date,
+    order_date_raw,
     order_demand_signed,
     greatest(coalesce(order_demand_signed, 0), 0)::bigint as order_demand,
     demand_parse_ok,
