@@ -1,0 +1,132 @@
+# Machine-Learning Demand Forecast Model for B2B Manufacturers
+
+**dbt + Supabase feature pipeline and demand forecast** for a manufacturing company with
+2,160 products across 33 categories — built the way a manufacturing FP&A / supply-chain
+team would actually consume it: a governed SQL layer feeding Power BI, with a small,
+deterministic ML job that writes its forecasts back into the warehouse.
+
+The project answers two business questions end to end:
+
+1. **What will demand be next month, per product?** — with an honest benchmark against
+   seasonal naive, published whether the model wins or loses.
+2. **Is the distribution channel positioned to serve that demand?** — channel inventory
+   vs trailing demand (months of supply), order backlog concentration, high-season flags.
+
+Everything is reproducible from source data with three commands (see
+[Runbook](#runbook)). No notebook-only logic, no copy-paste cleaning: the production
+cleaning lives in dbt staging, the exploration notebook imports the same loader module.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    K["Kaggle CSV<br/>(1,048,575 order lines)"] -->|"scripts/ingest_kaggle.py"| R[(raw_kaggle)]
+    G["scripts/gen_supply_attributes.py<br/>causal simulation, seed 42"] --> S[(raw_supply)]
+    R --> V["staging (views)<br/>1:1 typed, parsed"]
+    S --> V
+    V --> I["intermediate (views)<br/>dense monthly panel,<br/>point-in-time features"]
+    I --> M[(marts: dims + fcts)]
+    M --> T["training/train.py<br/>seasonal-naive, ridge, HistGB"]
+    T --> F[(forecast_output)]
+    F --> M
+    M --> P["Power BI / dbt docs"]
+```
+
+- **`staging`** — one view per source table, 1:1. All parsing happens here exactly once:
+  the uniform `YYYY/MM/DD` dates, the parenthesized negative demands (returns) floored
+  at 0 with the signed value kept for audit, the null-date rows quarantined.
+- **`intermediate`** — the modeling logic: zero-filled **product × month demand panel**
+  (a month with no orders *is* a zero-demand month), the locked point-in-time feature
+  table, the seasonal-naive baseline, the forecast join.
+- **`marts`** — tables for consumption: `dim_date`, `dim_product`,
+  `dim_product_category`, `fct_demand_monthly`, `fct_channel_supply_monthly`,
+  `fct_feature_snapshot_monthly` (the auditable training matrix),
+  `fct_forecast_monthly`, `fct_forecast_accuracy_monthly`.
+- **`forecast_output`** — written by `training/train.py`, read back by dbt. The ML
+  handoff is a table contract, not a notebook.
+
+## The locked modeling design
+
+| element | value |
+|---|---|
+| Target | `order_demand` (monthly units, floored at 0) |
+| Feature (i) | mean demand of the same month last year and the months before/after it (all from year − 1) |
+| Feature (ii) | order backlog at the opening of the month (synthetic, causal) |
+| Feature (iii) | channel inventory at the opening of the month (synthetic, causal) |
+| Feature (iv) | category high-season binary flag (from the 2011–2015 profile only) |
+| Train / test | 2012-01 – 2015-12 / **H1 2016** (locked; Jul–Dec 2016 untouched, 2011 is lag warm-up) |
+| Models | seasonal naive (reference) · Ridge (log1p features/target) · HistGradientBoosting (log1p features/target) |
+| Metric | **WMAPE** (+ bias, FVA vs naive) — MAPE is unusable with zero-demand months |
+
+**Benchmark results on the locked test window (H1 2016, 12,960 product-months):**
+
+| model | test WMAPE |
+|---|---|
+| seasonal naive (reference) | **41.2%** |
+| HistGradientBoosting | 46.2% |
+| Ridge (log1p) | 78.5% |
+
+With only the four locked features, gradient boosting does **not** beat seasonal naive —
+we publish that comparison rather than tune until the chart looks good. The pipeline's
+value is the governed, leak-proof feature layer and the benchmark discipline; adding
+category or price features (requiring spec approval) is the obvious next lever for FVA.
+`tests/features_point_in_time.sql` recomputes every feature from raw rows and fails on
+any future leakage; `tests/demand_reconciliation.sql` proves the synthetic generator and
+the dbt aggregation agree row by row.
+
+## Questions Power BI can ask from the marts
+
+| question | mart |
+|---|---|
+| Which products will run out of channel cover next quarter? (`months_of_supply` < 1) | `fct_channel_supply_monthly` |
+| Where is unfilled demand piling up? (backlog by category, product) | `fct_channel_supply_monthly` |
+| Which categories / SKUs drive forecast error? (WMAPE cut by category) | `fct_forecast_accuracy_monthly` |
+| How big is the high-season swing per category? | `fct_demand_monthly` + `high_season` |
+| Is the model better than last year's seasonal pattern, per category? (FVA) | `fct_forecast_accuracy_monthly` |
+
+## Runbook
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+
+# 1. one-time: create schemas on the Supabase "Demand Plan" project
+psql "$SUPABASE_CONNECTION_STRING" -f scripts/bootstrap_supabase.sql
+
+# 2. load sources ( Kaggle download is anonymous via kagglehub; set KAGGLE_* env vars
+#    only if anonymous access is unavailable )
+.venv/bin/python scripts/ingest_kaggle.py                 # -> raw_kaggle.order_history
+.venv/bin/python scripts/gen_supply_attributes.py --push  # -> raw_supply.demand_attributes
+
+# 3. build the warehouse (all tests run as part of build)
+.venv/bin/dbt build --profiles-dir .
+
+# 4. train + publish forecasts
+.venv/bin/python training/train.py
+
+# 5. docs
+.venv/bin/dbt docs generate --profiles-dir . && .venv/bin/dbt docs serve --profiles-dir .
+```
+
+Credentials are read from environment variables only (`SUPABASE_HOST/PORT/DB/USER/
+PASSWORD`, optional `KAGGLE_USERNAME/KEY`) — see `.env.example`, nothing is committed.
+`analysis/eda_product_demand.ipynb` is committed executed; it is exploration, not logic —
+every cleaning rule it motivated lives in dbt.
+
+## Data & license
+
+- Source data: ["Forecasts for Product Demand"](https://www.kaggle.com/datasets/felixzhao/productdemandforecasting)
+  (Kaggle, felixzhao) — historical order lines 2011-01 … 2017-01, 1,048,575 rows,
+  2,160 products, 33 categories, 4 warehouses. The CSV is **not** committed; it is
+  fetched by the ingestion script (Kaggle account terms apply).
+- `order_backlog`, `channel_inventory`, `high_season` are synthetic (this dataset has no
+  supply side), generated by a seeded causal simulation — documented and audited in
+  `scripts/gen_supply_attributes.py` and `docs/metrics.md`.
+
+## Known limitations
+
+- One evaluation split, one horizon (next-month). Rolling-origin validation is the next
+  step, not a rewrite.
+- 11,239 source rows (1.1%) have no date and are excluded from monthly rollups.
+- The synthetic supply side encodes *a* plausible replenishment policy, not the
+  manufacturer's real one — every number it produces is explainable from the flow
+  equations in `docs/metrics.md`.
