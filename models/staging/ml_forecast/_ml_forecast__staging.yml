@@ -1,0 +1,46 @@
+version: 2
+
+sources:
+  - name: ml
+    description: >
+      Model output written by training/train.py (outside dbt). dbt consumes it for
+      forecast and accuracy marts - this is the ML handoff point.
+    schema: forecast_output
+    tables:
+      - name: forecast_runs
+        description: One row per training run / model with its fit parameters and metrics.
+      - name: forecast_lines
+        description: One row per run x model x product x target month prediction.
+
+models:
+  - name: stg_ml__forecast_runs
+    description: 1:1 staging view of forecast_output.forecast_runs.
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['seasonal_naive', 'ridge_log1p', 'hist_gradient_boosting']
+      - name: wmape_test
+        description: Test-set WMAPE (%) reported by the training run.
+
+  - name: stg_ml__forecast_lines
+    description: 1:1 staging view of forecast_output.forecast_lines.
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: product_code
+        tests: [not_null]
+      - name: target_month
+        tests: [not_null]
+      - name: predicted_demand
+        description: Model prediction, floored at 0 by the training script.
+        tests:
+          - not_null
+      - name: actual_demand
+        description: Observed demand for the target month (joined by the training script).

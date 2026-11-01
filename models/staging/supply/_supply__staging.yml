@@ -1,0 +1,49 @@
+version: 2
+
+sources:
+  - name: supply
+    description: >
+      Synthetic supply-side attributes produced by scripts/gen_supply_attributes.py
+      (seeded, causal simulation; see the script header for the exact flow equations).
+      Every value is observed at the OPENING of its month - no same-month demand leakage.
+    schema: raw_supply
+    tables:
+      - name: demand_attributes
+        description: One row per product x month, 2011-01 .. 2016-12 (dense panel).
+
+models:
+  - name: stg_supply__demand_attributes
+    description: >
+      1:1 staging view of raw_supply.demand_attributes with types applied.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: product_category
+        tests: [not_null]
+      - name: month
+        description: Month start date; all attribute values are opening-of-month.
+        tests: [not_null]
+      - name: order_backlog_units
+        description: Backlog at the opening of the month (ML feature).
+        tests:
+          - not_null
+      - name: channel_inventory_units
+        description: Channel stock at the opening of the month (ML feature).
+        tests:
+          - not_null
+      - name: high_season
+        description: 1 when the category-month is a top-4 demand month (2011-2015 profile).
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+      - name: fulfilled_units
+        description: "Audit: units shipped to customers in the month."
+      - name: demand_monthly_units
+        description: >
+          Audit: input demand for the month, identical to the dbt-computed total
+          (asserted by tests/demand_reconciliation.sql).
+        tests:
+          - not_null

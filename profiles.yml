@@ -1,0 +1,15 @@
+# Committed WITHOUT secrets: every credential comes from env vars (see .env.example).
+# Run dbt with:  dbt build --profiles-dir .
+demand_plan:
+  target: prod
+  outputs:
+    prod:
+      type: postgres
+      host: "{{ env_var('SUPABASE_HOST') }}"
+      port: "{{ env_var('SUPABASE_PORT', '5432') | int }}"
+      user: "{{ env_var('SUPABASE_USER') }}"
+      password: "{{ env_var('SUPABASE_PASSWORD') }}"
+      dbname: "{{ env_var('SUPABASE_DB', 'postgres') }}"
+      schema: analytics
+      sslmode: require
+      threads: 4

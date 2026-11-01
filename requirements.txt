@@ -1,0 +1,11 @@
+dbt-core~=1.10.0
+dbt-postgres~=1.10.0
+psycopg[binary]~=3.2
+pandas~=2.3
+numpy~=2.3
+scikit-learn~=1.7
+matplotlib~=3.10
+kagglehub~=0.3
+nbformat~=5.10
+nbclient~=0.10
+ipykernel~=6.30

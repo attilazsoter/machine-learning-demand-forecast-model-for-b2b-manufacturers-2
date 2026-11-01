@@ -1,0 +1,52 @@
+version: 2
+
+sources:
+  - name: kaggle
+    description: >
+      'Forecasts for Product Demand' (Kaggle: felixzhao/productdemandforecasting),
+      historical order lines of a manufacturing company, 2011-01 .. 2017-01.
+      Loaded VERBATIM (all columns text) by scripts/ingest_kaggle.py; dbt never writes here.
+    schema: raw_kaggle
+    tables:
+      - name: order_history
+        description: One row per raw CSV row (product x warehouse x order-date line).
+
+models:
+  - name: stg_kaggle__order_history
+    description: >
+      1:1 staging view of raw_kaggle.order_history. Parses the uniform YYYY/MM/DD dates,
+      parses Order_Demand text - values like "(1234)" are returns/corrections and are
+      parsed as negative integers into order_demand_signed, then floored at 0 into
+      order_demand (audit column order_demand_raw kept). Full-row duplicates are kept:
+      they are repeated order lines and demand sums them.
+    columns:
+      - name: product_code
+        description: Product identifier (Product_Code in the raw file).
+        tests: [not_null]
+      - name: warehouse
+        description: Source warehouse; dropped from all downstream analysis by design.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Whse_A', 'Whse_C', 'Whse_J', 'Whse_S']
+      - name: product_category
+        description: Product category; product_code -> category is 1:1 in this data.
+        tests: [not_null]
+      - name: order_date
+        description: >
+          Parsed order date (local date the customer needed the product). NULL when the
+          raw file has no date (11,239 rows) - those rows cannot join to monthly grains.
+      - name: order_demand_signed
+        description: Signed parsed demand; negatives are returns/corrections.
+      - name: order_demand
+        description: order_demand_signed floored at 0 - the modeling quantity.
+      - name: order_demand_raw
+        description: Verbatim source text, for audit.
+      - name: demand_parse_ok
+        description: True when the raw demand text parsed cleanly.
+        tests:
+          - accepted_values:
+              arguments:
+                values: [true]
+                quote: false

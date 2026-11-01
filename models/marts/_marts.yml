@@ -1,0 +1,134 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: ISO calendar day dimension covering the demand history (2011-01-01 .. 2016-12-31).
+    columns:
+      - name: date_day
+        description: Primary key - one row per day.
+        tests:
+          - not_null
+          - unique
+
+  - name: dim_product
+    description: >
+      One row per product with its category (product -> category is 1:1 in the source)
+      and demand history statistics over 2011-01 .. 2016-12.
+    columns:
+      - name: product_code
+        description: Primary key.
+        tests:
+          - not_null
+          - unique
+
+  - name: dim_product_category
+    description: One row per product category with product counts and demand share.
+    columns:
+      - name: product_category
+        description: Primary key.
+        tests:
+          - not_null
+          - unique
+
+  - name: fct_demand_monthly
+    description: >
+      Observed demand at product x month grain (zero-filled panel). The core actuals
+      fact for forecasting and Power BI demand reporting.
+    columns:
+      - name: product_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_code
+      - name: month
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+
+  - name: fct_channel_supply_monthly
+    description: >
+      Channel-inventory intelligence: opening channel stock, backlog and fulfilment per
+      product x month, with months_of_supply against trailing demand. Powers the
+      inventory-side questions in Power BI.
+    columns:
+      - name: product_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_code
+      - name: month
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: months_of_supply
+        description: >
+          Opening channel stock divided by trailing 3-month average demand
+          (excluding the current month). NULL when trailing demand is zero.
+
+  - name: fct_feature_snapshot_monthly
+    description: >
+      The exact training matrix consumed by training/train.py, materialized for
+      inspection: locked features + target + dataset_split (train 2012-01..2015-12,
+      test 2016-01..2016-06, everything else excluded).
+    columns:
+      - name: product_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_code
+      - name: month
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: dataset_split
+        description: train / test / excluded.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['train', 'test', 'excluded']
+
+  - name: fct_forecast_monthly
+    description: Model predictions per run x model x product x target month.
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: product_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_code
+
+  - name: fct_forecast_accuracy_monthly
+    description: >
+      Forecast accuracy at product x month x model grain, with per-row absolute
+      percentage error where actual > 0 (aggregate accuracy uses WMAPE - see
+      docs/metrics.md - because MAPE is unusable with zero-demand months).
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: product_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_code

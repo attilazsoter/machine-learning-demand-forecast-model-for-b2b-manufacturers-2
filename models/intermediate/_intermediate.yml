@@ -1,0 +1,100 @@
+version: 2
+
+models:
+  - name: int_demand_monthly
+    description: >
+      Dense product x month demand panel, 2011-01 .. 2016-12. Months without orders are
+      genuine zero-demand months (zero-filled), which is the correct basis for the
+      seasonal-lag features and the seasonal-naive baseline. The warehouse attribute is
+      intentionally dropped here: demand aggregates to product level.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: total_demand
+        description: Sum of floored order demand in the month.
+        tests:
+          - not_null
+      - name: n_order_rows
+        description: Number of source order lines summed into the month.
+
+  - name: int_demand_baseline
+    description: >
+      Seasonal-naive reference: forecast for month m is the observed demand of month
+      m-12. The ML models must beat this to justify themselves (FVA).
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: seasonal_naive_demand
+        description: Demand of the same month one year earlier; NULL for the first 12 months.
+
+  - name: int_features_monthly
+    description: >
+      Point-in-time-correct feature table (the training matrix), one row per
+      product x month. Features use only information available at the opening of the
+      target month:
+      - ref_seasonal_demand_avg: mean demand of months (m-13, m-12, m-11), i.e. the
+        same month last year plus the prior and following months of last year
+        (locked definition). Only targets with all three reference months inside the
+        data range are kept - the first fully-featured month is 2012-02.
+      - order_backlog_units / channel_inventory_units: opening-of-month values from
+        the causal supply simulation.
+      - high_season: category x month binary flag from the 2011-2015 profile.
+      Target: target_order_demand (observed demand of the month).
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        description: Target month (the month being forecast).
+        tests: [not_null]
+      - name: target_order_demand
+        description: Observed demand of the target month (the label).
+        tests: [not_null]
+      - name: ref_seasonal_demand_avg
+        description: Locked feature (i) - mean of y-1 months m-1, m, m+1.
+        tests: [not_null]
+      - name: order_backlog_units
+        description: Locked feature (ii) - opening backlog.
+        tests: [not_null]
+      - name: channel_inventory_units
+        description: Locked feature (iii) - opening channel inventory.
+        tests: [not_null]
+      - name: high_season
+        description: Locked feature (iv) - category high-season binary flag.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+
+  - name: int_forecast_lines
+    description: Typed view over the ML handoff table (run x model x product x month predictions).
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: product_code
+        tests: [not_null]
+      - name: target_month
+        tests: [not_null]
+
+  - name: int_forecast_accuracy_monthly
+    description: >
+      Joins each prediction to observed demand and computes error measures per
+      run x model x product x target month.
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: abs_error
+        description: Absolute error (absolute value of predicted minus actual) for the product-month.

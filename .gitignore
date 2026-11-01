@@ -1,0 +1,20 @@
+# secrets
+.env
+*.env
+!*.example
+
+# python
+__pycache__/
+.venv/
+*.pyc
+
+# dbt
+target/
+logs/
+dbt_packages/
+
+# local data artifacts (source data stays in Kaggle; generated CSVs are reproducible)
+data/
+
+# os/editor
+.DS_Store
