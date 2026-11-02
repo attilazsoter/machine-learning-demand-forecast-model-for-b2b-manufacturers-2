@@ -1,3 +1,5 @@
+{{ config(materialized='table') }}
+
 with demand as (
     select * from {{ ref('int_demand_monthly') }}
 ),

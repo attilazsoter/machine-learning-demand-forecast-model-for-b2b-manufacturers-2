@@ -63,7 +63,7 @@ flowchart LR
 | model | test WMAPE |
 |---|---|
 | seasonal naive (reference) | **41.2%** |
-| HistGradientBoosting | 46.2% |
+| HistGradientBoosting | 46.6% |
 | Ridge (log1p) | 78.5% |
 
 With only the four locked features, gradient boosting does **not** beat seasonal naive —

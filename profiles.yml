@@ -12,4 +12,5 @@ demand_plan:
       dbname: "{{ env_var('SUPABASE_DB', 'postgres') }}"
       schema: analytics
       sslmode: require
+      options: "-c statement_timeout=0"
       threads: 4

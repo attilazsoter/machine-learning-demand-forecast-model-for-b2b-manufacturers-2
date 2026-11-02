@@ -12,6 +12,27 @@ create schema if not exists intermediate;
 create schema if not exists marts;
 create schema if not exists forecast_output;
 
+-- ML handoff contract: training/train.py owns the DATA here, but the TABLES are
+-- provisioned up front so `dbt build` succeeds before the first training run.
+create table if not exists forecast_output.forecast_runs (
+    run_id text,
+    model_name text,
+    trained_at timestamptz default now(),
+    params text,
+    wmape_train numeric,
+    wmape_test numeric,
+    n_train_rows bigint,
+    n_test_rows bigint
+);
+create table if not exists forecast_output.forecast_lines (
+    run_id text,
+    model_name text,
+    product_code text,
+    target_month date,
+    predicted_demand numeric,
+    actual_demand numeric
+);
+
 -- Optional least-privilege role for dbt (uncomment and set a password if you
 -- prefer not to use the `postgres` role):
 -- create role dbt_bot login password 'change-me-strong';

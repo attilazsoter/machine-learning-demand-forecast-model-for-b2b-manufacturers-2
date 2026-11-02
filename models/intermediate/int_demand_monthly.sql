@@ -1,3 +1,5 @@
+{{ config(materialized='table') }}
+
 with product_universe as (
     select distinct product_code
     from {{ ref('stg_kaggle__order_history') }}

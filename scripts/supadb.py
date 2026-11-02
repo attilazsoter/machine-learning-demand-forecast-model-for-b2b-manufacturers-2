@@ -37,6 +37,7 @@ def connect() -> psycopg.Connection:
         user=os.environ["SUPABASE_USER"],
         password=os.environ["SUPABASE_PASSWORD"],
         sslmode="require",
+        options="-c statement_timeout=0",
         connect_timeout=15,
     )
 
