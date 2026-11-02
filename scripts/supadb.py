@@ -59,11 +59,12 @@ def copy_frame(conn: psycopg.Connection, df: pd.DataFrame, schema: str, table: s
         import io
 
         buffer = io.StringIO()
-        df.astype(str).to_csv(buffer, index=False, header=False, na_rep="")
+        df.to_csv(buffer, index=False, header=False, na_rep="")
         buffer.seek(0)
-        cur.copy(
+        with cur.copy(
             f"copy {schema}.{table} ({placeholders}) from stdin with (format csv)"
-        )
+        ) as copy:
+            copy.write(buffer.read())
         cur.execute(f"select count(*) from {schema}.{table}")
         count = cur.fetchone()[0]
     conn.commit()

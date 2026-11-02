@@ -205,9 +205,10 @@ def write_output(conn, runs: pd.DataFrame, lines: pd.DataFrame) -> None:
             buffer = io.StringIO()
             frame.to_csv(buffer, index=False, header=False)
             buffer.seek(0)
-            cur.copy(
+            with cur.copy(
                 f"copy forecast_output.{table} ({', '.join(columns)}) from stdin with (format csv)"
-            )
+            ) as copy:
+                copy.write(buffer.read())
     conn.commit()
 
 
