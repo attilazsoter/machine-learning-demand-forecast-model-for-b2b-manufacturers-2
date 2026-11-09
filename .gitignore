@@ -19,3 +19,5 @@ data/
 
 # os/editor
 .DS_Store
+stderr*.log
+*.err
