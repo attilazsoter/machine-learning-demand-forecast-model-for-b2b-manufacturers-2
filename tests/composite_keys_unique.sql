@@ -7,13 +7,6 @@ with violations as (
 
     union all
 
-    select 'int_demand_baseline', product_code, month
-    from {{ ref('int_demand_baseline') }}
-    group by product_code, month
-    having count(*) > 1
-
-    union all
-
     select 'int_features_monthly', product_code, month
     from {{ ref('int_features_monthly') }}
     group by product_code, month

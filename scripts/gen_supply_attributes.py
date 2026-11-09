@@ -71,16 +71,19 @@ def build_attributes(normalized: pd.DataFrame) -> pd.DataFrame:
         category_of.rename("product_category"), left_on="product_code", right_index=True
     )
     shares = seasonal_profile(demand)
-    # top months per category by multi-year average share
-    mean_share = shares.groupby(["product_category", "period"])["share"].mean()
+    shares["month_of_year"] = shares["period"].dt.month
+    # average share per CALENDAR month across 2011-2015 (reviewer-gate fix: the
+    # previous version keyed on year-month instances, which left the flag dead
+    # outside 2011-2015)
+    mean_share = shares.groupby(["product_category", "month_of_year"])["share"].mean()
     high_season_keys = {
-        (category, month)
-        for category, month in mean_share.groupby(level=0)
+        (category, month_num)
+        for category, month_num in mean_share.groupby(level=0)
         .nlargest(HIGH_SEASON_MONTHS)
         .reset_index(level=0, drop=True)
         .index
     }
-    # category-month seasonal index rescaled so that its mean is 1
+    # category x calendar-month seasonal index rescaled so that its mean is 1
     season_index = mean_share.groupby(level=0).transform(
         lambda s: s / s[s > 0].mean() if (s > 0).any() else 1.0
     )
@@ -98,11 +101,10 @@ def build_attributes(normalized: pd.DataFrame) -> pd.DataFrame:
             .astype(float)
             .to_numpy()
         )
-        cat_season = (
-            season_index.loc[category]
-            .reindex(months, fill_value=1.0)
-            .to_numpy(dtype=float)
+        season_by_month = season_index.loc[category].reindex(
+            range(1, 13), fill_value=1.0
         )
+        cat_season = season_by_month.to_numpy(dtype=float)
 
         backlog_close = 0.0
         channel_close = 0.0
@@ -116,7 +118,7 @@ def build_attributes(normalized: pd.DataFrame) -> pd.DataFrame:
             noise = rng.uniform(0.9, 1.1)
             capacity = max(
                 1.0,
-                round((base_capacity + CAPACITY_BURN_RATE * backlog_close) * cat_season[t] * noise),
+                round((base_capacity + CAPACITY_BURN_RATE * backlog_close) * cat_season[month.month - 1] * noise),
             )
 
             # --- backlog loop: fulfil from capacity, remainder becomes backlog ---
@@ -148,7 +150,7 @@ def build_attributes(normalized: pd.DataFrame) -> pd.DataFrame:
                     "month": month.to_timestamp(),
                     "order_backlog_units": backlog_open,
                     "channel_inventory_units": channel_open,
-                    "high_season": int((category, month) in high_season_keys),
+                    "high_season": int((category, month.month) in high_season_keys),
                     "fulfilled_units": fulfilled,
                     "demand_monthly_units": p_demand[t],
                 }

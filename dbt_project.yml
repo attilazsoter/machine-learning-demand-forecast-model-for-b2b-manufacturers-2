@@ -20,3 +20,6 @@ models:
     marts:
       +materialized: table
       +schema: marts
+    experiments:
+      +materialized: table
+      +schema: experiments

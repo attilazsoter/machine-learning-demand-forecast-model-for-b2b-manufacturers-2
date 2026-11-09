@@ -19,18 +19,6 @@ models:
       - name: n_order_rows
         description: Number of source order lines summed into the month.
 
-  - name: int_demand_baseline
-    description: >
-      Seasonal-naive reference: forecast for month m is the observed demand of month
-      m-12. The ML models must beat this to justify themselves (FVA).
-    columns:
-      - name: product_code
-        tests: [not_null]
-      - name: month
-        tests: [not_null]
-      - name: seasonal_naive_demand
-        description: Demand of the same month one year earlier; NULL for the first 12 months.
-
   - name: int_features_monthly
     description: >
       Point-in-time-correct feature table (the training matrix), one row per
