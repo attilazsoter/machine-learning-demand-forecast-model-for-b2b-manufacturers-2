@@ -1,0 +1,91 @@
+version: 2
+
+models:
+  - name: expv1_features_category
+    description: >
+      Base monthly features (int_features_monthly joined to dim_product for product_category)
+      plus 33 binary one-hot columns (cat_001..cat_033) for the product category.
+      Point-in-time safe: all features use data up to the opening of the target month.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: product_category
+        tests: [not_null]
+      - name: target_order_demand
+        tests: [not_null]
+      - name: ref_seasonal_demand_avg
+        tests: [not_null]
+      - name: order_backlog_units
+        tests: [not_null]
+      - name: channel_inventory_units
+        tests: [not_null]
+      - name: high_season
+        tests: [not_null]
+      - name: cat_001
+        tests: [not_null]
+      - name: cat_002
+        tests: [not_null]
+      - name: cat_003
+        tests: [not_null]
+      - name: cat_004
+        tests: [not_null]
+      - name: cat_005
+        tests: [not_null]
+      - name: cat_006
+        tests: [not_null]
+      - name: cat_007
+        tests: [not_null]
+      - name: cat_008
+        tests: [not_null]
+      - name: cat_009
+        tests: [not_null]
+      - name: cat_010
+        tests: [not_null]
+      - name: cat_011
+        tests: [not_null]
+      - name: cat_012
+        tests: [not_null]
+      - name: cat_013
+        tests: [not_null]
+      - name: cat_014
+        tests: [not_null]
+      - name: cat_015
+        tests: [not_null]
+      - name: cat_016
+        tests: [not_null]
+      - name: cat_017
+        tests: [not_null]
+      - name: cat_018
+        tests: [not_null]
+      - name: cat_019
+        tests: [not_null]
+      - name: cat_020
+        tests: [not_null]
+      - name: cat_021
+        tests: [not_null]
+      - name: cat_022
+        tests: [not_null]
+      - name: cat_023
+        tests: [not_null]
+      - name: cat_024
+        tests: [not_null]
+      - name: cat_025
+        tests: [not_null]
+      - name: cat_026
+        tests: [not_null]
+      - name: cat_027
+        tests: [not_null]
+      - name: cat_028
+        tests: [not_null]
+      - name: cat_029
+        tests: [not_null]
+      - name: cat_030
+        tests: [not_null]
+      - name: cat_031
+        tests: [not_null]
+      - name: cat_032
+        tests: [not_null]
+      - name: cat_033
+        tests: [not_null]

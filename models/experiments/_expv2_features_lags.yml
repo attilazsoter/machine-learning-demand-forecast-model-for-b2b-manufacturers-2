@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: expv2_features_lags
+    description: >
+      Feature variant: base monthly features plus short demand lags
+      (1-month and 2-month demand from the prior months of the demand panel).
+      Point-in-time safe: lags use only months before the target month.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: target_order_demand
+        tests: [not_null]
+      - name: ref_seasonal_demand_avg
+        tests: [not_null]
+      - name: demand_lag_1m
+        tests: [not_null]
+      - name: demand_lag_2m
+        tests: [not_null]

@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: expv4_features_trailing
+    description: >
+      Feature variant: base monthly features plus trailing demand statistics
+      (3m mean, 6m mean, 6m sample stddev, 12m nonzero share). All trailing
+      windows exclude the current month, so features are point-in-time safe.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: target_order_demand
+        tests: [not_null]
+      - name: ref_seasonal_demand_avg
+        tests: [not_null]
+      - name: demand_3m_mean
+        tests: [not_null]
+      - name: demand_6m_mean
+        tests: [not_null]
+      - name: demand_6m_std
+        tests: [not_null]
+      - name: nonzero_share_12m
+        tests: [not_null]

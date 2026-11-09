@@ -1,0 +1,35 @@
+version: 2
+
+models:
+  - name: expv3_features_seasonal
+    description: >
+      Variant expv3: base monthly features plus a continuous category x
+      calendar-month seasonality index (category_month_seasonal_index). The
+      index is the average share of a year's demand falling in each calendar
+      month, derived from the 2011-2015 window only (locked profile window,
+      same convention as high_season). Missing category/month combinations
+      coalesce to the uniform 1.0/12 baseline. Point-in-time safe: the index
+      depends only on the target month's calendar month.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: product_category
+        tests: [not_null]
+      - name: target_order_demand
+        tests: [not_null]
+      - name: ref_seasonal_demand_avg
+        tests: [not_null]
+      - name: order_backlog_units
+        tests: [not_null]
+      - name: channel_inventory_units
+        tests: [not_null]
+      - name: high_season
+        tests: [not_null]
+      - name: category_month_seasonal_index
+        description: Continuous category x calendar-month seasonality index, 2011-2015 window only.
+        tests: [not_null]
+      - name: dataset_split
+        description: Trainer split flag; test = 2016-01..2016-06, otherwise train.
+        tests: [not_null]
