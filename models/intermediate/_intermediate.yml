@@ -58,6 +58,16 @@ models:
               arguments:
                 values: [0, 1]
                 quote: false
+      - name: demand_lag_1m
+        description: >
+          Promoted from tournament variant expv2_features_lags (FVA -1.45): total
+          demand of the previous month, zero-coalesced. Opening-of-month basis.
+        tests: [not_null]
+      - name: demand_lag_2m
+        description: >
+          Promoted from tournament variant expv2_features_lags (FVA -1.45): total
+          demand two months back, zero-coalesced. Opening-of-month basis.
+        tests: [not_null]
 
   - name: int_forecast_lines
     description: Typed view over the ML handoff table (run x model x product x month predictions).

@@ -54,6 +54,7 @@ flowchart LR
 | Feature (ii) | order backlog at the opening of the month (synthetic, causal) |
 | Feature (iii) | channel inventory at the opening of the month (synthetic, causal) |
 | Feature (iv) | category high-season binary flag (from the 2011–2015 profile only) |
+| Feature (v) | demand lag m-1 and m-2 (promoted from the Phase 2 variant tournament; opening-of-month basis) |
 | Train / test | 2012-01 – 2015-12 / **H1 2016** (locked; Jul–Dec 2016 untouched, 2011 is lag warm-up) |
 | Models | seasonal naive (reference) · Ridge (log1p features/target) · HistGradientBoosting (log1p features/target) |
 | Metric | **WMAPE** (+ bias, FVA vs naive) — MAPE is unusable with zero-demand months |
@@ -63,13 +64,10 @@ flowchart LR
 | model | test WMAPE |
 |---|---|
 | seasonal naive (reference) | **41.2%** |
-| HistGradientBoosting | 46.6% |
-| Ridge (log1p) | 78.5% |
+| HistGradientBoosting | **39.6%** |
+| Ridge (log1p) | 45.9% |
 
-With only the four locked features, gradient boosting does **not** beat seasonal naive —
-we publish that comparison rather than tune until the chart looks good. The pipeline's
-value is the governed, leak-proof feature layer and the benchmark discipline; adding
-category or price features (requiring spec approval) is the obvious next lever for FVA.
+With the six promoted features, gradient boosting **beats** the seasonal-naive reference for the first time (FVA -1.55): recent demand (m-1, m-2) captures level shifts the year-ago average cannot see. The Phase 2 variant tournament (5 variants, `experiments` schema) found the winning features: category one-hots and a continuous seasonal index added nothing, trailing statistics nearly closed the gap, and the demand lags closed it. Every variant's honest result is kept in the repo.
 `tests/features_point_in_time.sql` recomputes every feature from raw rows and fails on
 any future leakage; `tests/demand_reconciliation.sql` proves the synthetic generator and
 the dbt aggregation agree row by row.

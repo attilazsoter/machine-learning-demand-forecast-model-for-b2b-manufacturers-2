@@ -15,6 +15,10 @@ Models (locked design):
 - hist_gradient_boosting    sklearn HistGradientBoostingRegressor, log1p features,
                             log1p target.
 
+Feature set (6 columns after the Phase 2 promotion of expv2_features_lags):
+ref_seasonal_demand_avg, order_backlog_units, channel_inventory_units, high_season,
+demand_lag_1m, demand_lag_2m.
+
 Determinism: random_state=42 everywhere, deterministic input. Metric: WMAPE (%)
 on the locked test window 2016-01..2016-06 (see docs/metrics.md for why not MAPE).
 
@@ -41,24 +45,32 @@ FEATURES = [
     "order_backlog_units",
     "channel_inventory_units",
     "high_season",
+    "demand_lag_1m",
+    "demand_lag_2m",
 ]
 MODEL_NAMES = ["seasonal_naive", "ridge_log1p", "hist_gradient_boosting"]
 SNAPSHOT_QUERY = """
     select
         product_code, product_category, month,
         ref_seasonal_demand_avg, order_backlog_units, channel_inventory_units,
-        high_season, target_order_demand, dataset_split
+        high_season, demand_lag_1m, demand_lag_2m, target_order_demand, dataset_split
     from marts.fct_feature_snapshot_monthly
 """
 
 
-def feature_matrix(frame: pd.DataFrame) -> np.ndarray:
-    """Modeling features: log1p on the heavy-tailed numeric columns (linear models in
+def feature_matrix(frame: pd.DataFrame, feature_cols: list[str] | None = None) -> np.ndarray:
+    """Modeling features: log1p on heavy-tailed numeric columns (linear models in
     log space become multiplicative; extreme z-scores no longer extrapolate absurdly),
-    high_season stays binary."""
-    x = frame[FEATURES].to_numpy(float)
-    x[:, 0:3] = np.log1p(x[:, 0:3])
-    return x
+    binary 0/1 columns pass through. Same rule as training/run_variant.py."""
+    cols = feature_cols or FEATURES
+    out = []
+    for col in cols:
+        values = frame[col].to_numpy(float)
+        if np.isin(values, (0.0, 1.0)).all():
+            out.append(values)
+        else:
+            out.append(np.log1p(np.clip(values, 0, None)))
+    return np.column_stack(out)
 
 
 def wmape(y_true: np.ndarray, y_pred: np.ndarray) -> float:

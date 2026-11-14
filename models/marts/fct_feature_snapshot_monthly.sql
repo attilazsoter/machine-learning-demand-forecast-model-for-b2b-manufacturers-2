@@ -6,6 +6,8 @@ select
     f.order_backlog_units,
     f.channel_inventory_units,
     f.high_season,
+    f.demand_lag_1m,
+    f.demand_lag_2m,
     f.target_order_demand,
     case
         when f.month between date '2016-01-01' and date '2016-06-01' then 'test'

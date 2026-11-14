@@ -1,0 +1,33 @@
+version: 2
+
+models:
+  - name: expv5_features_combo
+    description: >
+      Feature variant combining the two round-1 partial winners: short
+      demand lags (1m, 2m) plus trailing demand statistics (3m mean, 6m
+      mean, 6m sample stddev, 12m nonzero share) on top of the base
+      monthly features. All trailing windows exclude the current month,
+      so features are point-in-time safe.
+    columns:
+      - name: product_code
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: target_order_demand
+        tests: [not_null]
+      - name: dataset_split
+        tests: [not_null]
+      - name: ref_seasonal_demand_avg
+        tests: [not_null]
+      - name: demand_lag_1m
+        tests: [not_null]
+      - name: demand_lag_2m
+        tests: [not_null]
+      - name: demand_3m_mean
+        tests: [not_null]
+      - name: demand_6m_mean
+        tests: [not_null]
+      - name: demand_6m_std
+        tests: [not_null]
+      - name: nonzero_share_12m
+        tests: [not_null]
