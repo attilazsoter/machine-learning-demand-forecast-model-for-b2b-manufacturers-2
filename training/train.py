@@ -48,13 +48,13 @@ FEATURES = [
     "demand_lag_1m",
     "demand_lag_2m",
 ]
-MODEL_NAMES = ["seasonal_naive", "ridge_log1p", "hist_gradient_boosting"]
 SNAPSHOT_QUERY = """
     select
         product_code, product_category, month,
         ref_seasonal_demand_avg, order_backlog_units, channel_inventory_units,
         high_season, demand_lag_1m, demand_lag_2m, target_order_demand, dataset_split
     from marts.fct_feature_snapshot_monthly
+    order by product_code, month
 """
 
 
@@ -82,24 +82,34 @@ def wmape(y_true: np.ndarray, y_pred: np.ndarray) -> float:
 
 
 def run_training(snapshot: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Fit all locked models on the snapshot and return (runs, lines) frames."""
+    """Fit all locked models on the snapshot and return (runs, lines) frames.
+
+    Alignment guarantee: predictions are computed for the FULL scored frame in one
+    pass and stored 1:1 with those rows. The DataFrame's row order (whatever order
+    Postgres returns the snapshot in) must never be assumed to group train and test
+    rows into contiguous blocks - this exact assumption once shipped 80,037
+    misaligned predictions that no key-uniqueness test could catch.
+    """
     df = snapshot.copy()
     df["month"] = pd.to_datetime(df["month"])
     df["high_season"] = df["high_season"].astype(int)
 
-    train = df[df["dataset_split"] == "train"]
-    test = df[df["dataset_split"] == "test"]
-    if train.empty or test.empty:
+    scored = (
+        df[df["dataset_split"].isin(["train", "test"])]
+        .sort_values(["product_code", "month"])
+        .reset_index(drop=True)
+    )
+    is_train = (scored["dataset_split"] == "train").to_numpy()
+    if not is_train.any() or is_train.all():
         raise ValueError("snapshot must contain both 'train' and 'test' splits")
 
-    x_train, y_train = feature_matrix(train), train["target_order_demand"].to_numpy(float)
-    x_test, y_test = feature_matrix(test), test["target_order_demand"].to_numpy(float)
-
+    x_scored = feature_matrix(scored)
+    y_scored = scored["target_order_demand"].to_numpy(float)
+    x_train, y_train = x_scored[is_train], y_scored[is_train]
     y_train_log = np.log1p(y_train)
 
     # --- seasonal naive: prediction IS the reference feature in raw units ---
-    pred_naive_tr = np.maximum(train[FEATURES[0]].to_numpy(float), 0)
-    pred_naive_te = np.maximum(test[FEATURES[0]].to_numpy(float), 0)
+    pred_naive = np.maximum(scored[FEATURES[0]].to_numpy(float), 0)
 
     # --- ridge on log1p target ---
     from sklearn.linear_model import Ridge
@@ -108,21 +118,19 @@ def run_training(snapshot: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     ridge = make_pipeline(StandardScaler(), Ridge(alpha=1.0))
     ridge.fit(x_train, y_train_log)
-    pred_ridge_te = np.maximum(np.expm1(ridge.predict(x_test)), 0)
-    pred_ridge_tr = np.maximum(np.expm1(ridge.predict(x_train)), 0)
+    pred_ridge = np.maximum(np.expm1(ridge.predict(x_scored)), 0)
 
     # --- gradient boosting on log1p target ---
     from sklearn.ensemble import HistGradientBoostingRegressor
 
     gbm = HistGradientBoostingRegressor(random_state=42)
     gbm.fit(x_train, y_train_log)
-    pred_gbm_te = np.maximum(np.expm1(gbm.predict(x_test)), 0)
-    pred_gbm_tr = np.maximum(np.expm1(gbm.predict(x_train)), 0)
+    pred_gbm = np.maximum(np.expm1(gbm.predict(x_scored)), 0)
 
     predictions = {
-        "seasonal_naive": (pred_naive_tr, pred_naive_te),
-        "ridge_log1p": (pred_ridge_tr, pred_ridge_te),
-        "hist_gradient_boosting": (pred_gbm_tr, pred_gbm_te),
+        "seasonal_naive": pred_naive,
+        "ridge_log1p": pred_ridge,
+        "hist_gradient_boosting": pred_gbm,
     }
     params = {
         "seasonal_naive": {"reference_feature": "ref_seasonal_demand_avg"},
@@ -138,16 +146,15 @@ def run_training(snapshot: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
                 "run_id": run_id,
                 "model_name": name,
                 "params": json.dumps(params[name]),
-                "wmape_train": wmape(y_train, predictions[name][0]),
-                "wmape_test": wmape(y_test, predictions[name][1]),
-                "n_train_rows": len(train),
-                "n_test_rows": len(test),
+                "wmape_train": wmape(y_scored[is_train], pred[is_train]),
+                "wmape_test": wmape(y_scored[~is_train], pred[~is_train]),
+                "n_train_rows": int(is_train.sum()),
+                "n_test_rows": int((~is_train).sum()),
             }
-            for name in MODEL_NAMES
+            for name, pred in predictions.items()
         ]
     )
 
-    scored = df[df["dataset_split"].isin(["train", "test"])].reset_index(drop=True)
     lines = pd.concat(
         [
             pd.DataFrame(
@@ -156,12 +163,11 @@ def run_training(snapshot: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
                     "model_name": name,
                     "product_code": scored["product_code"].to_numpy(),
                     "target_month": scored["month"].dt.date.to_numpy(),
-                    "predicted_demand": np.maximum(pred_tr_te, 0),
-                    "actual_demand": scored["target_order_demand"].to_numpy(float),
+                    "predicted_demand": pred,
+                    "actual_demand": y_scored,
                 }
             )
-            for name, (pred_tr, pred_te) in predictions.items()
-            for pred_tr_te in [np.concatenate([pred_tr, pred_te])]
+            for name, pred in predictions.items()
         ],
         ignore_index=True,
     )
