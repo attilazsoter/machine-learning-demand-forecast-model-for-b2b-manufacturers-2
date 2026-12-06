@@ -4,6 +4,23 @@ A complete, click-by-click guide to building two flagship visuals in Power BI De
 
 **Estimated time: ~10 minutes.**
 
+## Troubleshooting: "EMAXCONNINSESSION - max clients reached in session mode (pool_size: 15)"
+
+Cause: the **session pooler** ties every client connection to a dedicated server slot;
+the free tier allows 15. Power BI Import opens several parallel connections per table,
+so loading all tables at once bursts past the cap and the load cancels.
+
+Fixes, in order of ease:
+
+1. **Serialize the load**: File -> Options and settings -> Options -> CURRENT FILE ->
+   Data Load -> uncheck "Parallel loading of tables", then retry.
+2. **Load in two batches**: first `dim_product` + `fct_demand_monthly` +
+   `fct_channel_supply_monthly`, apply changes, then add the remaining tables.
+3. **Use the direct endpoint**: server `db.<project-ref>.supabase.co:5432` instead of
+   the session pooler (same credentials; no 15-client cap; requires IPv6
+   connectivity from the Windows machine). Do NOT switch to the transaction pooler
+   (port 6543) - its prepared-statement semantics break Power BI loads.
+
 ---
 
 ## 1. Prerequisites
