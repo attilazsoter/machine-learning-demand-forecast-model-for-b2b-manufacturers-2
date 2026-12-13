@@ -24,6 +24,7 @@ NUM_RE = re.compile(r"^\(?(\d+)\)?$")
 
 HISTORY_START = pd.Period("2011-01", freq="M")
 HISTORY_END = pd.Period("2016-12", freq="M")  # 2017-01 is a partial month: excluded
+HISTORY_END_TS = pd.Timestamp("2016-12-31")
 
 
 def locate_csv() -> Path:
@@ -56,8 +57,7 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
     for col in out.columns:
         out[col] = out[col].astype("string").str.strip()
 
-    dates = pd.to_datetime(out["order_date"], format="%Y/%m/%d", errors="coerce")
-    out["order_date"] = dates
+    out["order_date"] = pd.to_datetime(out["order_date"], format="%Y/%m/%d", errors="coerce")
 
     raw = out["order_demand"]
     match = raw.str.extract(NUM_RE)
@@ -65,7 +65,9 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
     sign = np.where(raw.str.startswith("("), -1, 1)
     out["order_demand_signed"] = (value * sign).astype("Int64")
     out["demand_parse_ok"] = out["order_demand_signed"].notna()
-    out["order_demand"] = out["order_demand_signed"].clip(lower=0).astype("int64")
+    # parse failures floor to 0 - identical to the dbt staging rule
+    # (greatest(coalesce(signed, 0), 0)); astype on Int64 with NA would raise
+    out["order_demand"] = out["order_demand_signed"].clip(lower=0).fillna(0).astype("int64")
 
     return out
 
@@ -78,19 +80,10 @@ def monthly_demand(normalized: pd.DataFrame) -> pd.DataFrame:
     """Product x month demand totals from dated rows <= 2016-12. Absent product-months
     mean zero demand; callers that need a dense panel zero-fill over HISTORY range."""
     dated = normalized.loc[
-        normalized["order_date"].notna()
-        & (normalized["order_date"] <= Timestamp_end()),
+        normalized["order_date"].notna() & (normalized["order_date"] <= HISTORY_END_TS),
         ["product_code", "order_date", "order_demand"],
     ]
-    dated = dated.assign(
-        month=dated["order_date"].dt.to_period("M").dt.to_timestamp(),
+    dated = dated.assign(month=dated["order_date"].dt.to_period("M").dt.to_timestamp())
+    return dated.groupby(["product_code", "month"], as_index=False).agg(
+        total_demand=("order_demand", "sum"), n_order_rows=("order_demand", "size")
     )
-    grouped = (
-        dated.groupby(["product_code", "month"], as_index=False)
-        .agg(total_demand=("order_demand", "sum"), n_order_rows=("order_demand", "size"))
-    )
-    return grouped
-
-
-def Timestamp_end() -> pd.Timestamp:
-    return pd.Timestamp("2016-12-31")
