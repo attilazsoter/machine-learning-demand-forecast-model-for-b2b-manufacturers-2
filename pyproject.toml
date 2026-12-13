@@ -32,8 +32,11 @@ build-backend = "hatchling.build"
 packages = ["src/demand_forecast"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/unit"]
+testpaths = ["tests/unit", "tests/integration"]
 addopts = "-q"
+markers = [
+    "integration: end-to-end tests against an ephemeral Postgres (set TEST_POSTGRES_URL)",
+]
 
 [tool.ruff]
 line-length = 100
