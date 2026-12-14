@@ -60,6 +60,10 @@ def run_training(snapshot: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     if not is_train.any() or is_train.all():
         raise ValueError("snapshot must contain both 'train' and 'test' splits")
 
+    from demand_forecast.evaluate import assert_temporal_split
+
+    assert_temporal_split(scored)  # train months must precede test months, strictly
+
     x_scored = feature_matrix(scored)
     y_scored = scored["target_order_demand"].to_numpy(float)
     x_train, y_train = x_scored[is_train], y_scored[is_train]

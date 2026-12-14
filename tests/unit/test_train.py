@@ -11,18 +11,19 @@ from demand_forecast.train import run_training
 
 
 def interleaved_snapshot() -> pd.DataFrame:
-    """Two products, four months, splits alternating BY MONTH (month-major physical
-    order like the real heap): m1 train, m2 test, m3 train, m4 test - for both
-    products. The old implementation attached concat(train_preds, test_preds) to this
-    interleaved order and mispaired every row after the first month."""
+    """Two products, four months, PHYSICALLY INTERLEAVED (test rows first and last in
+    row order) while staying temporally valid (all train months < all test months).
+    The old implementation attached concat(train_preds, test_preds) to this interleaved
+    order and mispaired every row. Every row has a DISTINCT ref value so any
+    mispairing changes the stored prediction."""
     rows = []
-    for month, split in [
-        ("2015-11-01", "train"),
-        ("2015-12-01", "test"),
-        ("2016-01-01", "train"),
-        ("2016-02-01", "test"),
+    for month, split, ref_a, ref_b in [
+        ("2016-01-01", "test", 100.0, 250.0),  # test row FIRST in physical order
+        ("2015-11-01", "train", 110.0, 260.0),
+        ("2015-12-01", "train", 120.0, 270.0),
+        ("2016-02-01", "test", 130.0, 280.0),  # test row LAST
     ]:
-        for product, ref in [("Product_A", 100.0), ("Product_B", 250.0)]:
+        for product, ref in [("Product_A", ref_a), ("Product_B", ref_b)]:
             rows.append(
                 {
                     "product_code": product,
