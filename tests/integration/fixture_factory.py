@@ -52,7 +52,8 @@ def expected() -> dict:
         "split_test_rows": 3 * 6,  # 2016-01 .. 2016-06
         "split_excluded_rows": 3 * 6,  # 2016-07 .. 2016-12
         "product_b_high_season_months": {9, 10, 11, 12},
-        "lines_per_model": 3 * 59,  # train + test scored rows per model
+        "lines_per_model": 3 * 53,  # train (47) + test (6) scored rows per model;
+        # excluded months are never scored, so not 3 * 59
     }
 
 

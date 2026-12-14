@@ -4,6 +4,7 @@ database with controlled fixtures, and golden expectations are asserted via SQL.
 import math
 import os
 
+import pandas as pd
 import psycopg
 import pytest
 
@@ -55,7 +56,7 @@ class TestFeatureSnapshot:
             .execute("select min(month) from marts.fct_feature_snapshot_monthly")
             .fetchone()[0]
         )
-        assert first == warehouse["expected"]["first_feature_month"]
+        assert pd.Timestamp(first) == warehouse["expected"]["first_feature_month"]
 
     def test_split_distribution(self, warehouse):
         expected = warehouse["expected"]
