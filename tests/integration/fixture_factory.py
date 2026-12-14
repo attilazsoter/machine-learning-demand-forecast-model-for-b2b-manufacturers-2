@@ -28,7 +28,8 @@ def raw_rows() -> list[tuple[str, str, str, str, str]]:
         else:
             rows.append(("Product_A", "Whse_A", "Category_001", date, "10"))
         # Product_B: 10*month - strictly increasing, so top-4 high season = {9..12}
-        rows.append(("Product_B", "Whse_B", "Category_002", date, str(10 * month)))
+        # (warehouse must be one of the locked accepted values: Whse_A/C/J/S)
+        rows.append(("Product_B", "Whse_J", "Category_002", date, str(10 * month)))
         # Product_C: intermittent - demand only in the first half of 2011
         if year == 2011 and month <= 6:
             rows.append(("Product_C", "Whse_C", "Category_001", date, "7"))
