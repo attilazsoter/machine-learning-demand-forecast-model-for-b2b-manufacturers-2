@@ -17,11 +17,10 @@ import subprocess
 import uuid
 from pathlib import Path
 
+import fixture_factory  # pytest adds this directory to sys.path (no __init__.py)
 import pandas as pd
 import psycopg
 import pytest
-
-import fixture_factory  # pytest adds this directory to sys.path (no __init__.py)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,11 +61,11 @@ demand_plan:
   outputs:
     ci:
       type: postgres
-      host: {conninfo['host']}
-      port: {conninfo['port']}
-      user: {conninfo['user']}
-      password: {conninfo['password']}
-      dbname: {conninfo['dbname']}
+      host: {conninfo["host"]}
+      port: {conninfo["port"]}
+      user: {conninfo["user"]}
+      password: {conninfo["password"]}
+      dbname: {conninfo["dbname"]}
       schema: ci_test
       sslmode: disable
       threads: 2
@@ -77,7 +76,7 @@ demand_plan:
 
 
 def _run_dbt(profiles_dir: Path) -> str:
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: PLW1510 - returncode is asserted with a custom error below
         [
             _dbt_executable(),
             "build",
@@ -167,11 +166,10 @@ def warehouse(conninfo, fixture_files, tmp_path_factory):
     conn = psycopg.connect(**conninfo)
     _run_bootstrap(conn)
 
-    with conn.cursor() as cur:
-        kaggle = pd.read_csv(fixture_files["kaggle_path"], dtype=str)
-        supply = pd.read_csv(fixture_files["supply_path"], dtype=str)
-        data_io.copy_frame(conn, kaggle, "raw_kaggle", "order_history")
-        data_io.copy_frame(conn, supply, "raw_supply", "demand_attributes")
+    kaggle = pd.read_csv(fixture_files["kaggle_path"], dtype=str)
+    supply = pd.read_csv(fixture_files["supply_path"], dtype=str)
+    data_io.copy_frame(conn, kaggle, "raw_kaggle", "order_history")
+    data_io.copy_frame(conn, supply, "raw_supply", "demand_attributes")
 
     profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt"), conninfo)
     first_build = _run_dbt(profiles_dir)

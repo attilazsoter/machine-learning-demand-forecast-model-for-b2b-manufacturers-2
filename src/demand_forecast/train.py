@@ -19,7 +19,7 @@ demand_lag_1m, demand_lag_2m.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
@@ -101,10 +101,14 @@ def run_training(snapshot: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
             "features_log1p": True,
             "scaler": "standard",
         },
-        "hist_gradient_boosting": {"random_state": 42, "target_transform": "log1p", "features_log1p": True},
+        "hist_gradient_boosting": {
+            "random_state": 42,
+            "target_transform": "log1p",
+            "features_log1p": True,
+        },
     }
 
-    run_id = f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    run_id = f"run_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
 
     runs = pd.DataFrame(
         [

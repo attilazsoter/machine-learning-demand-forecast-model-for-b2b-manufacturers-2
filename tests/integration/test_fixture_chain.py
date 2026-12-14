@@ -2,10 +2,9 @@
 normalize -> monthly demand -> causal supply simulation) on the controlled fixture.
 Runs everywhere - no database, no network."""
 
+import fixture_factory
 import pandas as pd
 import pytest
-
-import fixture_factory
 
 
 @pytest.fixture

@@ -50,22 +50,26 @@ class TestQualityGate:
 
     def test_best_model_selected_among_multiple(self):
         result = quality_gate(
-            runs_frame([
-                ("seasonal_naive", 41.16),
-                ("ridge_log1p", 45.89),
-                ("hist_gradient_boosting", 39.71),
-            ]),
+            runs_frame(
+                [
+                    ("seasonal_naive", 41.16),
+                    ("ridge_log1p", 45.89),
+                    ("hist_gradient_boosting", 39.71),
+                ]
+            ),
             min_improvement=1.0,
         )
         assert result["best_model"] == "hist_gradient_boosting"
 
     def test_nan_metrics_are_ignored(self):
         result = quality_gate(
-            runs_frame([
-                ("seasonal_naive", 41.16),
-                ("broken_model", float("nan")),
-                ("hist_gradient_boosting", 39.71),
-            ]),
+            runs_frame(
+                [
+                    ("seasonal_naive", 41.16),
+                    ("broken_model", float("nan")),
+                    ("hist_gradient_boosting", 39.71),
+                ]
+            ),
             min_improvement=1.0,
         )
         assert result["status"] == "pass"
@@ -80,25 +84,31 @@ class TestQualityGate:
 
 class TestTemporalSplitGuard:
     def test_valid_split_passes(self):
-        scored = pd.DataFrame({
-            "dataset_split": ["train", "train", "test"],
-            "month": pd.to_datetime(["2015-11-01", "2015-12-01", "2016-01-01"]),
-        })
+        scored = pd.DataFrame(
+            {
+                "dataset_split": ["train", "train", "test"],
+                "month": pd.to_datetime(["2015-11-01", "2015-12-01", "2016-01-01"]),
+            }
+        )
         assert_temporal_split(scored)  # no raise
 
     def test_interleaved_split_raises(self):
         # test month BEFORE a train month: training on the future relative to eval
-        scored = pd.DataFrame({
-            "dataset_split": ["train", "test", "train"],
-            "month": pd.to_datetime(["2015-11-01", "2015-12-01", "2016-01-01"]),
-        })
+        scored = pd.DataFrame(
+            {
+                "dataset_split": ["train", "test", "train"],
+                "month": pd.to_datetime(["2015-11-01", "2015-12-01", "2016-01-01"]),
+            }
+        )
         with pytest.raises(ValueError, match="temporal split violation"):
             assert_temporal_split(scored)
 
     def test_missing_split_raises(self):
-        scored = pd.DataFrame({
-            "dataset_split": ["train", "train"],
-            "month": pd.to_datetime(["2015-11-01", "2015-12-01"]),
-        })
+        scored = pd.DataFrame(
+            {
+                "dataset_split": ["train", "train"],
+                "month": pd.to_datetime(["2015-11-01", "2015-12-01"]),
+            }
+        )
         with pytest.raises(ValueError, match="both 'train' and 'test'"):
             assert_temporal_split(scored)

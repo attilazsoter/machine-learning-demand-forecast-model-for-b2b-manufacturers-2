@@ -44,7 +44,7 @@ def interleaved_snapshot() -> pd.DataFrame:
 
 class TestRunTrainingAlignment:
     def test_naive_predictions_equal_ref_feature_for_their_own_row(self):
-        runs, lines = run_training(interleaved_snapshot())
+        _runs, lines = run_training(interleaved_snapshot())
         naive = lines[lines["model_name"] == "seasonal_naive"]
         snapshot = interleaved_snapshot().set_index(["product_code", "month"])
         for _, row in naive.iterrows():

@@ -13,7 +13,9 @@ class TestWmape:
 
     def test_known_value(self):
         # sum|err| = |1-2| + |3-2| = 2 ; sum|y| = 6 -> 33.33%
-        assert wmape(np.array([1.0, 2.0, 3.0]), np.array([2.0, 2.0, 2.0])) == pytest.approx(33.333, abs=0.01)
+        assert wmape(np.array([1.0, 2.0, 3.0]), np.array([2.0, 2.0, 2.0])) == pytest.approx(
+            33.333, abs=0.01
+        )
 
     def test_tolerates_zero_actuals(self):
         # MAPE would divide by zero here; WMAPE weights by volume instead:

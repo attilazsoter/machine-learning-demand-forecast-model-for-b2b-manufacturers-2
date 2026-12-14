@@ -23,7 +23,9 @@ def seasonal_raw_rows() -> list[tuple[str, str, str, str, str]]:
     for year in range(2011, 2017):
         for month in range(1, 13):
             date = f"{year}/{month}/15"
-            rows.append(("Product_A", "Whse_A", "Category_001", date, "500" if month in (11, 12) else "0"))
+            rows.append(
+                ("Product_A", "Whse_A", "Category_001", date, "500" if month in (11, 12) else "0")
+            )
             rows.append(("Product_B", "Whse_A", "Category_002", date, "100"))
     # a returns line, a garbage line, an undated line, a 2017 line, a duplicate
     rows.append(("Product_A", "Whse_A", "Category_001", "2015/11/15", "(50)"))

@@ -28,7 +28,6 @@ from demand_forecast.evaluate import feature_matrix, wmape
 
 
 def load_relation(relation: str) -> pd.DataFrame:
-    import psycopg
     from psycopg import sql
 
     parts = relation.split(".")
@@ -37,11 +36,10 @@ def load_relation(relation: str) -> pd.DataFrame:
     query = sql.SQL("select * from {}.{}").format(
         sql.Identifier(parts[0]), sql.Identifier(parts[1])
     )
-    with data_io.connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            columns = [c.name for c in cur.description]
-            rows = cur.fetchall()
+    with data_io.connect() as conn, conn.cursor() as cur:
+        cur.execute(query)
+        columns = [c.name for c in cur.description]
+        rows = cur.fetchall()
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -57,7 +55,10 @@ def main() -> int:
     df["month"] = pd.to_datetime(df["month"])
 
     required = {
-        "product_code", "month", "target_order_demand", "dataset_split",
+        "product_code",
+        "month",
+        "target_order_demand",
+        "dataset_split",
         "ref_seasonal_demand_avg",
     } | set(args.features.split(","))
     missing = required - set(df.columns)

@@ -7,18 +7,13 @@ would deliver it. Idempotent: truncates before each load.
 
 from __future__ import annotations
 
-import argparse
-
 import pandas as pd
 
 from demand_forecast import data_io, kaggle_data
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skip-download", action="store_true", help="reuse kagglehub cache")
-    args = parser.parse_args()
-
+    # kagglehub caches the download automatically, so re-runs never re-download
     csv_path = kaggle_data.locate_csv()
     raw = kaggle_data.load_raw(csv_path)
     raw = raw.rename(

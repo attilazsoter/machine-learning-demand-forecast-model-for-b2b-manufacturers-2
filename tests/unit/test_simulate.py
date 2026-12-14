@@ -8,7 +8,6 @@ These encode the invariants that make the synthetic data honest:
 - full determinism under the fixed seed
 - the demand audit column must reproduce the input demand exactly"""
 
-import numpy as np
 import pandas as pd
 
 N_MONTHS = 12 * 6  # 2011-01 .. 2016-12
@@ -81,11 +80,24 @@ class TestBuildAttributes:
             rows.append(("Product_X", "Whse_A", "Category_009", f"2011/{month}/15", "10000"))
             rows.append(("Product_X", "Whse_A", "Category_009", f"2012/{month}/15", "100000"))
         import pandas as pd
+
         from demand_forecast import kaggle_data
 
-        attrs = build_attributes(kaggle_data.normalize(pd.DataFrame(
-            rows, columns=["Product_Code", "Warehouse", "Product_Category", "Date", "Order_Demand"], dtype=str
-        )))
+        attrs = build_attributes(
+            kaggle_data.normalize(
+                pd.DataFrame(
+                    rows,
+                    columns=[
+                        "Product_Code",
+                        "Warehouse",
+                        "Product_Category",
+                        "Date",
+                        "Order_Demand",
+                    ],
+                    dtype=str,
+                )
+            )
+        )
         x = attrs[attrs["product_code"] == "Product_X"].sort_values("month")
         surge = x[x["month"].dt.year == 2012]
         # the FIRST surge month still opens with an empty backlog (the surge hits
@@ -103,7 +115,10 @@ class TestBuildAttributes:
         flagged = a[a["high_season"] == 1]["month"].dt.month.unique()
         assert len(flagged) > 0
         assert set(flagged).issubset({11, 12})  # A's demand lives in Nov/Dec only
-        assert a[(a["month"].dt.year == 2016) & (a["month"].dt.month == 12)]["high_season"].iloc[0] == 1
+        assert (
+            a[(a["month"].dt.year == 2016) & (a["month"].dt.month == 12)]["high_season"].iloc[0]
+            == 1
+        )
 
     def test_high_season_count_bounded_by_history(self, seasonal_normalized):
         from demand_forecast.simulate import build_attributes

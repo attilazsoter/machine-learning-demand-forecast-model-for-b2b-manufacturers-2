@@ -98,9 +98,7 @@ def build_attributes(normalized: pd.DataFrame) -> pd.DataFrame:
 
         for t, month in enumerate(months):
             trailing = p_demand[max(0, t - 12) : t]
-            base_capacity = max(
-                1.0, CAPACITY_BUFFER * (trailing.mean() if trailing.size else 1.0)
-            )
+            base_capacity = max(1.0, CAPACITY_BUFFER * (trailing.mean() if trailing.size else 1.0))
             noise = rng.uniform(0.9, 1.1)
             capacity = max(
                 1.0,
@@ -127,9 +125,7 @@ def build_attributes(normalized: pd.DataFrame) -> pd.DataFrame:
             channel_close = available - sell_through  # >= 0 by construction
 
             # place a new order to hold REPLENISH_TARGET_MONTHS of sell-through
-            target = REPLENISH_TARGET_MONTHS * (
-                p_demand[max(0, t - 6) : t].mean() if t else 1.0
-            )
+            target = REPLENISH_TARGET_MONTHS * (p_demand[max(0, t - 6) : t].mean() if t else 1.0)
             inventory_position = channel_close + pipeline.sum()
             pipeline[-1] = max(0.0, target - inventory_position)
 
