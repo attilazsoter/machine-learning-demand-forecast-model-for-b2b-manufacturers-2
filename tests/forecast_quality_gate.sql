@@ -13,7 +13,7 @@ with runs as (
         wmape_test::float8 as wmape
     from {{ source('ml', 'forecast_runs') }}
     where wmape_test is not null
-      and not isnan(wmape_test::float8)
+      and wmape_test::text <> 'NaN'
 ),
 naive as (
     select wmape from runs where model_name = 'seasonal_naive'
