@@ -144,6 +144,7 @@ create trigger trg_forecast_runs_immutable
 -- 5. Append-only enforcement for the audit trail
 -- ---------------------------------------------------------------------------
 create function forecast_output.forbid_audit_mutation() returns trigger
+  security definer set search_path = pg_catalog, forecast_output, pg_temp
   language plpgsql as $$
 begin
   raise exception 'registry_audit is append-only';
@@ -173,9 +174,10 @@ begin
 end $$;
 
 create function forecast_output.forbid_audit_truncate() returns trigger
+  security definer set search_path = pg_catalog, forecast_output, pg_temp
   language plpgsql as $$
 begin
-    raise exception 'TRUNCATE refused: the registry audit trail is append-only';
+  raise exception 'TRUNCATE refused: the registry audit trail is append-only';
 end $$;
 
 drop trigger if exists trg_forecast_lines_no_truncate on forecast_output.forecast_lines;
@@ -550,3 +552,318 @@ grant select on forecast_output.forecast_runs, forecast_output.forecast_lines
 
 -- role_monitor may create ONLY in the monitoring schema (write-scoped sandbox);
 -- negative tests prove it cannot write production schemas
+
+-- ---------------------------------------------------------------------------
+-- 8. Atomic publication foundation (Phase 8.2a)
+--    The loading dock: training stages a batch outside the warehouse, then ONE
+--    transaction moves the batch into the permanent tables, registers both
+--    deployable models, stores the artifacts and writes the audit records.
+--    Either the whole batch arrives or nothing does.
+-- ---------------------------------------------------------------------------
+
+create schema if not exists publication_staging;
+revoke all on schema publication_staging from public;
+grant usage on schema publication_staging to role_training;
+
+-- the loading dock: prediction lines staged by training, isolated per batch
+create table if not exists publication_staging.lines (
+    batch_id         text not null,
+    run_id           text not null,
+    model_name       text not null,
+    product_code     text not null,
+    target_month     date not null,
+    predicted_demand numeric not null,
+    actual_demand    numeric not null
+);
+create index if not exists ix_staging_lines_batch on publication_staging.lines (batch_id);
+
+-- artifact staging: base64-encoded joblib bytes + their declared checksum
+create table if not exists publication_staging.artifacts (
+    batch_id        text not null,
+    run_id          text not null,
+    model_name      text not null,
+    artifact_b64    text not null,
+    artifact_sha256 text not null,
+    feature_list    jsonb not null
+);
+create index if not exists ix_staging_artifacts_batch on publication_staging.artifacts (batch_id);
+
+grant select, insert, delete on publication_staging.lines, publication_staging.artifacts to role_training;
+-- ACCESS-ISOLATION LIMITATION (documented; single-tenant by design): these grants
+-- are table-wide, so any role_training session can read or DELETE another
+-- training session's staged batch (batch ids are application-generated, not
+-- per-session). In-place UPDATE is not granted. The publication path is
+-- FAIL-SAFE against this: a batch whose rows were removed is refused outright
+-- ("empty or missing"), never partially published. Row-level security per
+-- session was deliberately not introduced: role_training is a single-tenant
+-- service role, not a multi-tenant boundary.
+
+-- 8a-0. owner-controlled configuration. The storage-admission cap is READ from
+--       this table by the publish function (with owner privileges): a session
+--       GUC or a function argument would be a caller-controlled bypass, because
+--       placeholder GUCs like app.storage_admission_cap_bytes are settable by
+--       ANY session. Operational roles have no access to this table at all -
+--       not even SELECT. The owner updates the cap administratively.
+create table if not exists forecast_output.registry_config (
+    key        text primary key,
+    value      jsonb not null,
+    updated_at timestamptz not null default now(),
+    updated_by text not null
+);
+insert into forecast_output.registry_config (key, value, updated_by)
+values ('storage_admission_cap_bytes', to_jsonb(419430400::bigint), 'registry-bootstrap')
+on conflict (key) do nothing;
+revoke all on forecast_output.registry_config from public;
+revoke all on forecast_output.registry_config
+    from role_training, role_deploy, role_monitor, role_reporting;
+
+-- 8a. publish_training_run — ONE transaction moves the staged batch into the
+--     permanent tables, registers both deployable models as candidates, stores
+--     the artifacts and writes the audit records, then clears the staged batch.
+--     Any failure rolls the entire publication back. The admission check inside
+--     the same transaction refuses publications that would exceed the configured
+--     storage share.
+create function forecast_output.publish_training_run(
+    p_batch_id             text,
+    p_run_id               text,
+    p_git_commit_sha       text,
+    p_git_dirty            boolean,
+    p_training_snapshot_id text,
+    p_train_start          date,
+    p_train_end            date,
+    p_test_start           date,
+    p_test_end             date,
+    p_hyperparameters      jsonb,
+    p_dependency_lock_sha  text,
+    p_generator_version    text,
+    p_model_metrics        jsonb,
+    p_initiated_by         text
+) returns text
+  security definer set search_path = pg_catalog, forecast_output, publication_staging, pg_temp
+  language plpgsql as $$
+declare
+    v_staged_rows   integer;
+    v_staged_bytes  bigint;
+    v_db_size       bigint;
+    v_cap           bigint;
+    v_model         text;
+    v_metrics       jsonb;
+    v_registry_id   bigint;
+    v_run_row       record;
+begin
+    -- serialize publications and race-proof the seal
+    perform pg_advisory_xact_lock(hashtext('forecast_output.model_registry'));
+    lock table forecast_output.forecast_lines, forecast_output.forecast_runs,
+               publication_staging.lines, publication_staging.artifacts
+        in share row exclusive mode;
+
+    -- admission check (application-level guard, not a provider-enforced cap):
+    -- measured database size + the staged batch's bytes (with an index allowance)
+    -- must stay within the configured share of the database
+    v_db_size := pg_database_size(current_database());
+    select coalesce(sum(octet_length(row_to_json(l)::text)), 0) into v_staged_bytes
+    from publication_staging.lines l where l.batch_id = p_batch_id;
+    select v_staged_bytes + coalesce(sum(octet_length(a.artifact_b64)) * 3 / 4, 0)
+      into v_staged_bytes
+    from publication_staging.artifacts a where a.batch_id = p_batch_id;
+    -- the cap comes from the owner-controlled configuration table (8a-0): a
+    -- caller cannot raise it via a session GUC or a function argument
+    select nullif((value #>> '{}')::text, '')::bigint into v_cap
+    from forecast_output.registry_config where key = 'storage_admission_cap_bytes';
+    v_cap := coalesce(v_cap, 419430400);
+    if v_cap <= 0 then
+        raise exception 'storage admission cap misconfigured: %', v_cap;
+    end if;
+    if v_db_size + (v_staged_bytes * 5 / 2) > v_cap then
+        raise exception 'storage admission refused: database % bytes + projected % bytes exceeds cap % bytes',
+                        v_db_size, v_staged_bytes, v_cap;
+    end if;
+
+    -- the staged batch must exist and belong to this publication
+    select count(*) into v_staged_rows from publication_staging.lines where batch_id = p_batch_id;
+    if v_staged_rows = 0 then
+        raise exception 'staging batch % is empty or missing', p_batch_id;
+    end if;
+
+    -- the run must not already be published (publications are unique per run_id)
+    if exists (select 1 from forecast_output.forecast_runs where run_id = p_run_id) then
+        raise exception 'run % is already published', p_run_id;
+    end if;
+
+    -- every staged model must have declared metrics
+    for v_model in
+        select distinct model_name from publication_staging.lines where batch_id = p_batch_id
+    loop
+        if not (p_model_metrics ? v_model) then
+            raise exception 'staged model % has no declared metrics', v_model;
+        end if;
+    end loop;
+
+    -- forecast_runs: one row per declared model
+    for v_model, v_metrics in
+        select key, value from jsonb_each(p_model_metrics)
+    loop
+        insert into forecast_output.forecast_runs (
+            run_id, model_name, wmape_test
+        ) values (
+            p_run_id, v_model,
+            (v_metrics ->> 'wmape_test')::numeric
+        );
+    end loop;
+
+    -- move the staged prediction lines into the permanent table (pre-registration:
+    -- the immutability triggers allow this; the run is sealed by the registrations
+    -- that follow within this same transaction)
+    insert into forecast_output.forecast_lines (
+        run_id, model_name, product_code, target_month, predicted_demand, actual_demand
+    )
+    select run_id, model_name, product_code, target_month, predicted_demand, actual_demand
+    from publication_staging.lines where batch_id = p_batch_id;
+
+    -- register each deployable model (everything except the naive reference) with
+    -- its staged artifact, atomically with the publication
+    for v_model, v_metrics in
+        select key, value from jsonb_each(p_model_metrics) where key <> 'seasonal_naive'
+    loop
+        insert into forecast_output.model_registry (
+            run_id, model_name, status, git_commit_sha, training_snapshot_id,
+            train_period, test_period, hyperparameters, dependency_lock_sha,
+            wmape_test, fva
+        ) values (
+            p_run_id, v_model, 'candidate', p_git_commit_sha, p_training_snapshot_id,
+            daterange(p_train_start, p_train_end + 1, '[)'),
+            daterange(p_test_start,  p_test_end  + 1, '[)'),
+            p_hyperparameters, p_dependency_lock_sha,
+            (v_metrics ->> 'wmape_test')::numeric,
+            (v_metrics ->> 'fva')::numeric
+        );
+
+        insert into forecast_output.registry_audit (
+            registry_id, action, initiated_by, previous_status, new_status
+        ) values (
+            currval('forecast_output.model_registry_registry_id_seq'),
+            'registered', p_initiated_by, null, 'candidate'
+        );
+
+        -- store the staged artifact bytes; the INSERT only completes when the
+        -- decoded bytes hash to the declared checksum (sha256 is built-in, no
+        -- pgcrypto needed) - a mismatch means the artifact is refused
+        insert into forecast_output.model_artifacts (
+            run_id, model_name, artifact, artifact_sha256, feature_list
+        )
+        select p_run_id, s.model_name, decode(s.artifact_b64, 'base64'), s.artifact_sha256,
+               s.feature_list
+        from publication_staging.artifacts s
+        where s.batch_id = p_batch_id and s.model_name = v_model
+          and s.artifact_sha256 = encode(sha256(decode(s.artifact_b64, 'base64')), 'hex');
+        if not found then
+            raise exception 'artifact missing or checksum mismatch for model %', v_model;
+        end if;
+    end loop;
+
+    -- clear THIS publication's staging rows (batch-scoped: concurrent batches
+    -- in other staging rows are untouched)
+    delete from publication_staging.lines where batch_id = p_batch_id;
+    delete from publication_staging.artifacts where batch_id = p_batch_id;
+
+    return format('published run %s (%s staged lines)', p_run_id, v_staged_rows);
+end $$;
+
+-- publication is a TRAINING capability: the training pipeline stages the batch
+-- and invokes the atomic publication itself - it must never need deployment
+-- credentials, and no other role may publish
+grant execute on function forecast_output.publish_training_run(
+    text, text, text, boolean, text, date, date, date, date, jsonb, text, text, jsonb, text)
+    to role_training;
+-- the function was created AFTER the section-7 blanket PUBLIC revoke, so it
+-- inherited PostgreSQL's default PUBLIC EXECUTE: revoke it explicitly (deployment,
+-- monitoring, reporting and the Supabase API roles must not be able to publish)
+revoke execute on function forecast_output.publish_training_run(
+    text, text, text, boolean, text, date, date, date, date, jsonb, text, text, jsonb, text)
+    from public;
+revoke execute on function forecast_output.publish_training_run(
+    text, text, text, boolean, text, date, date, date, date, jsonb, text, text, jsonb, text)
+    from role_deploy;
+revoke execute on function forecast_output.publish_training_run(
+    text, text, text, boolean, text, date, date, date, date, jsonb, text, text, jsonb, text)
+    from role_monitor;
+revoke execute on function forecast_output.publish_training_run(
+    text, text, text, boolean, text, date, date, date, date, jsonb, text, text, jsonb, text)
+    from role_reporting;
+
+-- ---------------------------------------------------------------------------
+-- 8b. Permission tightening: the atomic publication replaces the bypass paths
+-- ---------------------------------------------------------------------------
+-- training can no longer INSERT predictions directly into the permanent tables
+-- (that would bypass the staging + atomic publication + sealing) ...
+revoke insert on forecast_output.forecast_runs, forecast_output.forecast_lines from role_training;
+revoke select on forecast_output.forecast_runs, forecast_output.forecast_lines from role_training;
+-- ... and can no longer register candidates outside the atomic publication
+revoke execute on function forecast_output.register_candidate(
+    text, text, text, text, date, date, date, date, jsonb, text, numeric, numeric, text)
+    from role_training;
+-- standalone registration is available to NO operational role: new candidates
+-- enter the registry exclusively through publish_training_run, which adds the
+-- atomicity, artifact checksum, provenance and storage-admission controls that
+-- standalone registration bypasses. The legacy path remains callable ONLY by the
+-- registry owner (section 9) for the stage-II live migration of already-published
+-- historical runs - an administrative operation, not an operational one.
+revoke execute on function forecast_output.register_candidate(
+    text, text, text, text, date, date, date, date, jsonb, text, numeric, numeric, text)
+    from role_deploy;
+revoke execute on function forecast_output.register_candidate(
+    text, text, text, text, date, date, date, date, jsonb, text, numeric, numeric, text)
+    from public;
+
+-- ---------------------------------------------------------------------------
+-- 9. Trust-boundary ownership. A restricted, NON-LOGIN role owns every object
+--    the SECURITY DEFINER functions touch, so the definer path executes with
+--    registry_owner's privileges - NOT the migration role's or an
+--    administrator's. The migration role that applies this script (the Supabase
+--    migration role in production, df_test locally) retains administrative
+--    control only. registry_owner cannot log in and owns nothing else.
+-- ---------------------------------------------------------------------------
+do $$ begin
+    if not exists (select 1 from pg_roles where rolname = 'registry_owner') then
+        create role registry_owner nologin;
+    end if;
+end $$;
+
+do $$
+declare
+    r record;
+begin
+    -- relations: tables, views, materialized views and sequences in the two
+    -- trusted schemas referenced by the definer search paths
+    for r in
+        select n.nspname as schema_name, c.relname as object_name, c.relkind
+        from pg_class c
+        join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname in ('forecast_output', 'publication_staging')
+          and c.relkind in ('r', 'v', 'm', 'S')
+    loop
+        if r.relkind = 'S' then
+            execute format('alter sequence %I.%I owner to registry_owner',
+                           r.schema_name, r.object_name);
+        elsif r.relkind = 'v' then
+            execute format('alter view %I.%I owner to registry_owner',
+                           r.schema_name, r.object_name);
+        else
+            execute format('alter table %I.%I owner to registry_owner',
+                           r.schema_name, r.object_name);
+        end if;
+    end loop;
+    -- functions, including the trigger functions
+    for r in
+        select format('%I.%I(%s)', n.nspname, p.proname,
+                      pg_get_function_identity_arguments(p.oid)) as fn
+        from pg_proc p
+        join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'forecast_output'
+    loop
+        execute format('alter function %s owner to registry_owner', r.fn);
+    end loop;
+end $$;
+
+alter schema forecast_output owner to registry_owner;
+alter schema publication_staging owner to registry_owner;

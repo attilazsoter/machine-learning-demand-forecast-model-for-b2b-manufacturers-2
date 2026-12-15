@@ -10,6 +10,7 @@ dependencies = [
     "pandas~=2.3",
     "numpy~=2.3",
     "scikit-learn~=1.7",
+    "joblib~=1.6",
     "kagglehub~=0.3",
 ]
 

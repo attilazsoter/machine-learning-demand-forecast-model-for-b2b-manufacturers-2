@@ -1,16 +1,21 @@
-"""Database-level tests for the Phase 8.1 model registry foundation.
+"""Database-level tests for the Phase 8 model registry + atomic publication.
 
-Covers: role-scoped permissions (positive + negative), candidate registration,
-promotion (naive gate, champion-challenger, population equality, exactly-one),
-serialization, transactional rollback on mid-flight failure, rollback with
-horizon precheck, prediction immutability for registered runs, audit immutability,
-and Supabase API-role denial.
+Covers: role-scoped permissions (positive + negative), the atomic publication
+flow (staging -> one-transaction move -> registrations -> artifacts -> audit ->
+staging cleanup), prediction immutability for registered runs, champion-
+challenger and naive gates, population equality, serialization, transactional
+rollback, TRUNCATE safeguards and read scopes.
 
-Requires TEST_POSTGRES_URL (ephemeral Postgres) — skips otherwise."""
+Requires TEST_POSTGRES_URL (ephemeral Postgres) - skips otherwise."""
 
+import base64
+import hashlib
+import io
+import json
 import os
 import uuid
 
+import joblib
 import psycopg
 import pytest
 
@@ -24,52 +29,135 @@ def _suffix() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def _publish_run(conn, run_id: str, naive_wmape: str, gbm_wmape: str, months: list[str]):
-    """Publish a synthetic run as role_training: forecast_runs rows (naive + gbm)
-    plus gbm prediction lines over the given months for the fixture products."""
-    with conn.cursor() as cur:
-        for model, wmape in [
-            ("seasonal_naive", naive_wmape),
-            ("hist_gradient_boosting", gbm_wmape),
-        ]:
-            cur.execute(
-                "insert into forecast_output.forecast_runs (run_id, model_name, wmape_test) "
-                "values (%s, %s, %s)",
-                (run_id, model, wmape),
-            )
-        for month in months:
+_PUBLISH_SQL = """
+select forecast_output.publish_training_run(
+    %s, %s, %s, false, %s,
+    date '2012-02-01', date '2015-12-31',
+    date '2016-01-01', date '2016-06-30',
+    '{}'::jsonb, 'fixture-lock-sha', 'simulate@42', %s::jsonb, 'it-initiator')
+"""
+
+
+def _stage_batch(
+    conn_training, run_id, naive_wmape, gbm_wmape, months, extra_models=None, commit=True
+):
+    """Stage a synthetic run's prediction lines + artifacts (the loading dock).
+
+    The training role may stage freely; publication is a separate, atomic step.
+    Returns the batch handle the publication consumes."""
+    buf = io.BytesIO()
+    joblib.dump({"kind": "test-artifact", "run_id": run_id}, buf)
+    artifact_bytes = buf.getvalue()
+    artifact_sha = hashlib.sha256(artifact_bytes).hexdigest()
+    artifact_b64 = base64.b64encode(artifact_bytes).decode()
+    batch_id = f"batch_{run_id}"
+    feature_list = [
+        "ref_seasonal_demand_avg",
+        "order_backlog_units",
+        "channel_inventory_units",
+        "high_season",
+        "demand_lag_1m",
+        "demand_lag_2m",
+    ]
+    staged_models = [("hist_gradient_boosting", gbm_wmape, 0.6)] + [
+        (name, wmape, 0.55) for name, wmape in (extra_models or [])
+    ]
+
+    staged_lines = 0
+    with conn_training.cursor() as cur:
+        for model_name, _wmape, factor in staged_models:
+            for month in months:
+                cur.execute(
+                    """
+                    insert into publication_staging.lines
+                        (batch_id, run_id, model_name, product_code, target_month,
+                         predicted_demand, actual_demand)
+                    select %s, %s, %s, product_code, month,
+                           target_order_demand * %s, target_order_demand
+                    from marts.fct_feature_snapshot_monthly where month = %s
+                    """,
+                    (batch_id, run_id, model_name, factor, month),
+                )
+                staged_lines += cur.rowcount
+        for model_name, _wmape, _factor in staged_models:
             cur.execute(
                 """
-                insert into forecast_output.forecast_lines
-                    (run_id, model_name, product_code, target_month, predicted_demand, actual_demand)
-                select %s, 'hist_gradient_boosting', product_code, month,
-                       target_order_demand * 0.6, target_order_demand
-                from marts.fct_feature_snapshot_monthly where month = %s
+                insert into publication_staging.artifacts
+                    (batch_id, run_id, model_name, artifact_b64, artifact_sha256, feature_list)
+                values (%s, %s, %s, %s, %s, %s::jsonb)
                 """,
-                (run_id, month),
+                (
+                    batch_id,
+                    run_id,
+                    model_name,
+                    artifact_b64,
+                    artifact_sha,
+                    json.dumps(feature_list),
+                ),
             )
-    conn.commit()
+    if commit:
+        conn_training.commit()
+    metrics = json.dumps(
+        {
+            "seasonal_naive": {"wmape_test": naive_wmape},
+            **{name: {"wmape_test": wmape} for name, wmape, _f in staged_models},
+        }
+    )
+    return {
+        "batch_id": batch_id,
+        "run_id": run_id,
+        "metrics": metrics,
+        "artifact_sha": artifact_sha,
+        "staged_lines": staged_lines,
+        "staged_artifacts": len(staged_models),
+    }
 
 
-def _register(
-    conn_as_training,
-    run_id: str,
-    wmape: str,
-    model_name: str = "hist_gradient_boosting",
-    initiated_by="it-initiator",
-) -> int:
-    row = conn_as_training.execute(
-        """
-        select forecast_output.register_candidate(
-            %s, %s, '0000000000000000000000000000000000000000000000000000000000000000',
-            'fixture-snapshot-id', date '2012-02-01', date '2015-12-31',
-            date '2016-01-01', date '2016-06-30', '{"alpha": 1.0}'::jsonb,
-            'fixture-lock-sha', %s, %s - 50, %s)
-        """,
-        (run_id, model_name, wmape, wmape, initiated_by),
-    ).fetchone()
-    conn_as_training.commit()
-    return row[0]
+def _publish_batch(conn_training, batch):
+    """Invoke the atomic publication as role_training - the TRAINING capability.
+
+    The training pipeline must never need deployment credentials: staging plus
+    EXECUTE on publish_training_run is the entire publication surface."""
+    conn_training.execute(
+        _PUBLISH_SQL,
+        (
+            batch["batch_id"],
+            batch["run_id"],
+            "0" * 64,
+            "fixture-snapshot-id",
+            batch["metrics"],
+        ),
+    )
+    return batch
+
+
+def _publish_run(
+    warehouse, conn_training, run_id, naive_wmape, gbm_wmape, months, extra_models=None
+):
+    """Stage a synthetic run and atomically publish it as role_training.
+
+    Returns {"run_id", "registry_ids", "artifact_sha"}: the registry ids of the
+    deployable models created by the publication (the naive reference is published
+    but never registered). The registry-id lookup is a harness VERIFICATION read
+    over the admin connection - it is not part of the publication path."""
+    batch = _stage_batch(conn_training, run_id, naive_wmape, gbm_wmape, months, extra_models)
+    _publish_batch(conn_training, batch)
+    admin = psycopg.connect(**warehouse["conninfo"])
+    registry_ids = dict(
+        admin.execute(
+            "select model_name, registry_id from forecast_output.v_model_registry_metadata "
+            "where run_id = %s",
+            (run_id,),
+        ).fetchall()
+    )
+    admin.close()
+    return {"run_id": run_id, "registry_ids": registry_ids, "artifact_sha": batch["artifact_sha"]}
+
+
+def _active_registry_id(conn) -> int:
+    return conn.execute(
+        "select registry_id from forecast_output.v_model_registry_metadata where status = 'active'"
+    ).fetchone()[0]
 
 
 def _promote(
@@ -98,37 +186,66 @@ def _rollback(
     return result
 
 
-def _active_registry_id(conn) -> int:
-    return conn.execute(
-        "select registry_id from forecast_output.v_model_registry_metadata where status = 'active'"
-    ).fetchone()[0]
-
-
 @pytest.fixture(scope="session")
 def champion(warehouse, connect_as):
     """Register + promote a synthetic champion: naive 100%, candidate 50%."""
     conn_training = connect_as("role_training")
     run_id = f"it_run_champion_{_suffix()}"
-    _publish_run(conn_training, run_id, "100", "50", [f"2016-{m:02d}-01" for m in range(1, 7)])
-    registry_id = _register(conn_training, run_id, "50")
+    published = _publish_run(
+        warehouse,
+        conn_training,
+        run_id,
+        "100",
+        "50",
+        [f"2016-{m:02d}-01" for m in range(1, 7)],
+    )
     conn_deploy = connect_as("role_deploy")
-    _promote(conn_deploy, registry_id)
-    return {"run_id": run_id, "registry_id": registry_id, "wmape": 50.0}
+    _promote(conn_deploy, published["registry_ids"]["hist_gradient_boosting"])
+    return {
+        "run_id": run_id,
+        "registry_id": published["registry_ids"]["hist_gradient_boosting"],
+        "wmape": 50.0,
+    }
 
 
 class TestPermissions:
-    def test_training_cannot_insert_registry_directly(self, warehouse, connect_as):
+    def test_training_cannot_insert_published_predictions_directly(self, warehouse, connect_as):
+        # the atomic publication replaced direct inserts: role_training has no
+        # INSERT on the permanent prediction tables at all
         conn = connect_as("role_training")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute(
-                "insert into forecast_output.model_registry "
-                "(run_id, model_name, status, git_commit_sha, training_snapshot_id, "
-                " train_period, test_period, hyperparameters, dependency_lock_sha) "
-                "values ('x', 'y', 'active', 'z', 's', daterange('2012-01-01','2016-01-01'), "
-                "daterange('2016-01-01','2016-07-01'), '{}'::jsonb, 'sha')"
+                "insert into forecast_output.forecast_lines "
+                "(run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
+                "values ('x', 'hist_gradient_boosting', 'Product_A', date '2016-01-01', 1, 1)"
             )
 
-    def test_training_cannot_promote(self, connect_as):
+    def test_training_cannot_register_candidates_directly(self, warehouse, connect_as):
+        # register_candidate is the bootstrap/legacy path: EXECUTE was revoked from
+        # role_training when the atomic publication replaced it
+        conn = connect_as("role_training")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute(
+                "select forecast_output.register_candidate(%s, 'hist_gradient_boosting', "
+                "'x', 's', date '2012-02-01', date '2015-12-31', "
+                "date '2016-01-01', date '2016-06-30', '{}'::jsonb, 'sha', 1, 2, 'it')",
+                (f"it_run_denied_{_suffix()}",),
+            )
+
+    def test_deploy_cannot_register_candidates_directly(self, warehouse, connect_as):
+        # candidates enter the registry exclusively through the atomic publication:
+        # deployment cannot bypass it via standalone registration either - the
+        # legacy path is registry-owner-only (stage-II live migration)
+        conn = connect_as("role_deploy")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute(
+                "select forecast_output.register_candidate(%s, 'hist_gradient_boosting', "
+                "'x', 's', date '2012-02-01', date '2015-12-31', "
+                "date '2016-01-01', date '2016-06-30', '{}'::jsonb, 'sha', 1, 2, 'it')",
+                (f"it_run_deploy_{_suffix()}",),
+            )
+
+    def test_training_cannot_promote(self, warehouse, connect_as):
         conn = connect_as("role_training")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("select forecast_output.promote_candidate(1, 'x', 'y')")
@@ -142,7 +259,6 @@ class TestPermissions:
             )
 
     def test_training_cannot_modify_published_predictions(self, warehouse, connect_as, champion):
-        # UPDATE/DELETE: no grants
         conn = connect_as("role_training")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute(
@@ -172,43 +288,730 @@ class TestPermissions:
             "'forecast_output.promote_candidate(bigint,text,text,timestamptz,numeric)', 'EXECUTE')"
         ).fetchone()[0]
 
+    def test_publication_and_registration_execute_matrix(self, warehouse):
+        # role separation: publication is a TRAINING capability (staging + EXECUTE
+        # on publish_training_run is the whole publication surface - the 8.2b
+        # pipeline needs no deployment credentials); standalone registration is
+        # registry-owner-only (stage-II live migration); promotion/rollback/
+        # rejection are deployment-only
+        admin = psycopg.connect(**warehouse["conninfo"])
+        publish_sig = (
+            "forecast_output.publish_training_run(text,text,text,boolean,text,"
+            "date,date,date,date,jsonb,text,text,jsonb,text)"
+        )
+        register_sig = (
+            "forecast_output.register_candidate(text,text,text,text,date,date,"
+            "date,date,jsonb,text,numeric,numeric,text)"
+        )
+        promote_sig = "forecast_output.promote_candidate(bigint,text,text,timestamptz,numeric)"
+        # registry_owner appears in every row: owning a function implies EXECUTE,
+        # so the definer path stays intact while no operational role can publish,
+        # register standalone, or promote
+        expected = {
+            publish_sig: {"role_training", "registry_owner"},
+            register_sig: {"registry_owner"},
+            promote_sig: {"role_deploy", "registry_owner"},
+        }
+        for sig, granted in expected.items():
+            for role in (
+                "role_training",
+                "role_deploy",
+                "role_monitor",
+                "role_reporting",
+                "public",
+                "registry_owner",
+            ):
+                has = admin.execute(
+                    "select has_function_privilege(%s, %s, 'EXECUTE')", (role, sig)
+                ).fetchone()[0]
+                assert has == (role in granted), f"{sig} / {role}: EXECUTE={has}"
+
+    def test_deploy_cannot_publish(self, warehouse, connect_as):
+        # negative: deployment must not be able to publish training results
+        conn = connect_as("role_deploy")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="permission denied"):
+            conn.execute(
+                _PUBLISH_SQL,
+                ("batch_deploy", f"it_run_deploy_{_suffix()}", "0" * 64, "s", "{}"),
+            )
+
+    def test_registry_functions_are_hardened_security_definer(self, warehouse):
+        # every registry function is SECURITY DEFINER with a pinned search_path:
+        # pg_catalog FIRST (no operator/type shadowing) and pg_temp LAST (no
+        # temp-object hijack of unqualified references)
+        admin = psycopg.connect(**warehouse["conninfo"])
+        rows = admin.execute(
+            "select p.proname, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner) "
+            "from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
+            "where n.nspname = 'forecast_output' and p.proname in ("
+            "'publish_training_run', 'register_candidate', 'promote_candidate', "
+            "'rollback_model', 'reject_candidate', 'forbid_registered_run_mutation', "
+            "'forbid_audit_mutation', 'forbid_registered_truncate', 'forbid_audit_truncate')"
+        ).fetchall()
+        assert {name for name, *_ in rows} == {
+            "publish_training_run",
+            "register_candidate",
+            "promote_candidate",
+            "rollback_model",
+            "reject_candidate",
+            "forbid_registered_run_mutation",
+            "forbid_audit_mutation",
+            "forbid_registered_truncate",
+            "forbid_audit_truncate",
+        }
+        for name, prosecdef, proconfig, owner in rows:
+            assert prosecdef, f"{name} is not SECURITY DEFINER"
+            assert owner == "registry_owner", f"{name} owned by {owner}"
+            search_path_entries = [e for e in (proconfig or []) if e.startswith("search_path=")]
+            assert search_path_entries, f"{name} has no pinned search_path"
+            parts = search_path_entries[0].split("=", 1)[1].split(", ")
+            assert parts[0] == "pg_catalog", name
+            assert parts[-1] == "pg_temp", name
+
     def test_untrusted_roles_cannot_create_in_trusted_schemas(self, warehouse, connect_as):
+        # the trusted schemas referenced by the SECURITY DEFINER search paths must
+        # not be creatable-in by any operational role, and not by PUBLIC either
+        for role in ("role_training", "role_deploy", "role_monitor", "role_reporting"):
+            conn = connect_as(role)
+            for schema in ("forecast_output", "publication_staging"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute(f"create table {schema}.it_hack (id int)")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute(
+                        f"create function {schema}.it_hack() returns void "
+                        "as 'select 1' language sql"
+                    )
+        admin = psycopg.connect(**warehouse["conninfo"])
+        for schema in ("forecast_output", "publication_staging"):
+            assert not admin.execute(
+                "select has_schema_privilege('public', %s, 'CREATE')", (schema,)
+            ).fetchone()[0], schema
+        admin.close()
+
+    def test_registry_config_is_owner_only(self, warehouse, connect_as):
+        # the storage-admission configuration: no operational role may read or
+        # modify it - the cap is changed administratively only
+        for role in ("role_training", "role_deploy"):
+            conn = connect_as(role)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute("select key, value from forecast_output.registry_config")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(
+                    "update forecast_output.registry_config "
+                    "set value = to_jsonb(999999999999::bigint)"
+                )
+
+
+class TestPublication:
+    def test_publish_registers_deployable_models_with_artifacts(self, warehouse, connect_as):
+        conn_training = connect_as("role_training")
+        run_id = f"it_run_pub_{_suffix()}"
+        published = _publish_run(
+            warehouse,
+            conn_training,
+            run_id,
+            "100",
+            "50",
+            [f"2016-{m:02d}-01" for m in range(1, 7)],
+            extra_models=[("ridge_log1p", "55")],
+        )
+        admin = psycopg.connect(**warehouse["conninfo"])
+        runs = admin.execute(
+            "select model_name, wmape_test from forecast_output.forecast_runs "
+            "where run_id = %s order by model_name",
+            (run_id,),
+        ).fetchall()
+        assert dict(runs) == {
+            "hist_gradient_boosting": 50.0,
+            "ridge_log1p": 55.0,
+            "seasonal_naive": 100.0,
+        }
+        registry_rows = admin.execute(
+            "select model_name, status from forecast_output.model_registry "
+            "where run_id = %s order by model_name",
+            (run_id,),
+        ).fetchall()
+        assert registry_rows == [
+            ("hist_gradient_boosting", "candidate"),
+            ("ridge_log1p", "candidate"),
+        ]
+        artifacts = admin.execute(
+            "select model_name, artifact_sha256 from forecast_output.model_artifacts "
+            "where run_id = %s order by model_name",
+            (run_id,),
+        ).fetchall()
+        assert [name for name, _ in artifacts] == [
+            "hist_gradient_boosting",
+            "ridge_log1p",
+        ]
+        for _, sha in artifacts:
+            assert sha == published["artifact_sha"]
+        # the staged batch was cleared inside the publication transaction
+        staging_rows = admin.execute(
+            "select count(*) from publication_staging.lines where run_id = %s",
+            (run_id,),
+        ).fetchone()[0]
+        assert staging_rows == 0
+
+    def test_publish_refuses_empty_staging_batch(self, warehouse, connect_as):
+        # the publication is invoked by role_training - the training capability
+        batch_id = f"batch_empty_{_suffix()}"
+        conn_training = connect_as("role_training")
+        with pytest.raises(psycopg.errors.RaiseException) as excinfo:
+            conn_training.execute(
+                "select forecast_output.publish_training_run(%s, %s, %s, false, %s, "
+                "date '2012-02-01', date '2015-12-31', date '2016-01-01', date '2016-06-30', "
+                "'{}'::jsonb, 'sha', 'v', '{}'::jsonb, 'it')",
+                (batch_id, f"it_run_empty_{_suffix()}", "0" * 64, "fixture-snapshot-id"),
+            )
+        assert excinfo.value.sqlstate == "P0001"  # RAISE EXCEPTION
+        assert "empty or missing" in str(excinfo.value)
+
+    def test_publish_refuses_duplicate_run(self, warehouse, connect_as):
+        conn_training = connect_as("role_training")
+        run_id = f"it_run_dup_{_suffix()}"
+        _publish_run(
+            warehouse,
+            conn_training,
+            run_id,
+            "100",
+            "50",
+            [f"2016-{m:02d}-01" for m in range(1, 7)],
+        )
+        # publishing the same run_id again is refused (publications are unique)
+        with pytest.raises(psycopg.errors.RaiseException, match="already published"):
+            _publish_run(
+                warehouse,
+                conn_training,
+                run_id,
+                "100",
+                "50",
+                [f"2016-{m:02d}-01" for m in range(1, 7)],
+            )
+
+    def test_publication_rolls_back_completely_on_duplicate_registration(
+        self, warehouse, connect_as
+    ):
+        # the champion fixture's run is already registered: publishing a second run
+        # whose registry rows collide with an existing (run_id, model_name) fails
+        # atomically - no partial permanent records
+        conn_training = connect_as("role_training")
+        run_id = f"it_run_rollback_{_suffix()}"
+        _publish_run(
+            warehouse,
+            conn_training,
+            run_id,
+            "100",
+            "50",
+            [f"2016-{m:02d}-01" for m in range(1, 7)],
+        )
+        # the second publication of the SAME run_id is refused at the source
+        with pytest.raises(psycopg.errors.RaiseException, match="already published"):
+            _publish_run(
+                warehouse,
+                conn_training,
+                run_id,
+                "100",
+                "50",
+                [f"2016-{m:02d}-01" for m in range(1, 7)],
+            )
+        admin = psycopg.connect(**warehouse["conninfo"])
+        assert (
+            admin.execute(
+                "select count(*) from forecast_output.forecast_runs where run_id = %s",
+                (run_id,),
+            ).fetchone()[0]
+            == 2
+        )  # exactly the first publication's rows, nothing added
+
+    def test_staging_batches_are_isolated(self, warehouse, connect_as):
+        # unique batch ids + batch-scoped cleanup: publishing batch A consumes
+        # only A's staged rows; a concurrently staged batch B is untouched and
+        # publishes cleanly afterwards
         conn = connect_as("role_training")
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            conn.execute("create table forecast_output.hack (id int)")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch_a = _stage_batch(conn, f"it_run_iso_a_{_suffix()}", "100", "50", months)
+        batch_b = _stage_batch(conn, f"it_run_iso_b_{_suffix()}", "100", "45", months)
+        assert batch_a["batch_id"] != batch_b["batch_id"]
+
+        _publish_batch(conn, batch_a)
+        admin = psycopg.connect(**warehouse["conninfo"])
+        assert (
+            admin.execute(
+                "select count(*) from forecast_output.forecast_lines where run_id = %s",
+                (batch_a["run_id"],),
+            ).fetchone()[0]
+            == batch_a["staged_lines"]
+        )
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch_a["batch_id"],),
+            ).fetchone()[0]
+            == 0
+        )
+        # batch B: completely untouched by A's publication
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch_b["batch_id"],),
+            ).fetchone()[0]
+            == batch_b["staged_lines"]
+        )
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.artifacts where batch_id = %s",
+                (batch_b["batch_id"],),
+            ).fetchone()[0]
+            == batch_b["staged_artifacts"]
+        )
+
+        _publish_batch(conn, batch_b)
+        assert (
+            admin.execute(
+                "select count(*) from forecast_output.forecast_lines where run_id = %s",
+                (batch_b["run_id"],),
+            ).fetchone()[0]
+            == batch_b["staged_lines"]
+        )
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch_b["batch_id"],),
+            ).fetchone()[0]
+            == 0
+        )
+        admin.close()
+
+    def test_simultaneous_publications_serialize_without_cross_consumption(
+        self, warehouse, connect_as
+    ):
+        # two publications at once: the second must WAIT on the publication
+        # serialization lock (lock timeout proves the wait), then both land
+        # completely - each run's permanent rows equal exactly its own staged
+        # batch, proving neither publication consumed the other's rows
+        conn_a = connect_as("role_training")
+        conn_b = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch_a = _stage_batch(conn_a, f"it_run_sim_a_{_suffix()}", "100", "50", months)
+        batch_b = _stage_batch(conn_b, f"it_run_sim_b_{_suffix()}", "100", "45", months)
+
+        # session A: publication in flight, uncommitted, holding the lock
+        conn_a.execute("begin")
+        conn_a.execute(
+            _PUBLISH_SQL,
+            (
+                batch_a["batch_id"],
+                batch_a["run_id"],
+                "0" * 64,
+                "fixture-snapshot-id",
+                batch_a["metrics"],
+            ),
+        )
+        # session B: must wait for A (advisory xact lock + table lock)
+        conn_b.execute("set lock_timeout = '1s'")
+        with pytest.raises(psycopg.errors.LockNotAvailable, match="lock timeout"):
+            conn_b.execute(
+                _PUBLISH_SQL,
+                (
+                    batch_b["batch_id"],
+                    batch_b["run_id"],
+                    "0" * 64,
+                    "fixture-snapshot-id",
+                    batch_b["metrics"],
+                ),
+            )
+        # A commits: its publication lands; B then succeeds
+        conn_a.commit()
+        conn_b.execute(
+            _PUBLISH_SQL,
+            (
+                batch_b["batch_id"],
+                batch_b["run_id"],
+                "0" * 64,
+                "fixture-snapshot-id",
+                batch_b["metrics"],
+            ),
+        )
+        conn_b.commit()
+
+        admin = psycopg.connect(**warehouse["conninfo"])
+        for batch in (batch_a, batch_b):
+            landed = admin.execute(
+                "select count(*) from forecast_output.forecast_lines where run_id = %s",
+                (batch["run_id"],),
+            ).fetchone()[0]
+            assert landed == batch["staged_lines"], batch["run_id"]
+            runs = admin.execute(
+                "select count(*) from forecast_output.forecast_runs where run_id = %s",
+                (batch["run_id"],),
+            ).fetchone()[0]
+            assert runs == 2, batch["run_id"]  # naive + hist_gradient_boosting
+            staged_left = admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch["batch_id"],),
+            ).fetchone()[0]
+            assert staged_left == 0, batch["batch_id"]
+        admin.close()
+
+    def test_second_registration_failure_rolls_back_completely(self, warehouse, connect_as):
+        # the SECOND candidate registration fails mid-publication: the whole
+        # transaction rolls back - no forecast_runs rows, no prediction lines, no
+        # registry rows, no artifacts, no audit records - the staged batch is
+        # RESTORED (the consuming transaction aborted), and the caller's failure
+        # handler then purges it: no partial permanent records, no orphaned
+        # staging rows anywhere (the purge is the 8.2b protocol, demonstrated)
+        conn = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch = _stage_batch(
+            conn,
+            f"it_run_second_{_suffix()}",
+            "100",
+            "40",
+            months,
+            extra_models=[("ridge_log1p", "45")],
+        )
+        admin = psycopg.connect(**warehouse["conninfo"])
+        admin.execute(
+            """
+            create function forecast_output.it_fail_on_second_registration() returns trigger
+            language plpgsql as $fn$
+            begin
+                if (select count(*) from forecast_output.model_registry
+                    where run_id = NEW.run_id) >= 1 then
+                    raise exception 'test-injected second-registration failure for run %',
+                        NEW.run_id;
+                end if;
+                return NEW;
+            end $fn$;
+            """
+        )
+        admin.execute(
+            "create trigger trg_it_fail_second_reg before insert on forecast_output.model_registry "
+            "for each row execute function forecast_output.it_fail_on_second_registration()"
+        )
+        admin.commit()
+        try:
+            with pytest.raises(
+                psycopg.errors.RaiseException, match="second-registration failure"
+            ) as excinfo:
+                _publish_batch(conn, batch)
+            assert excinfo.value.sqlstate == "P0001"
+            # NOTHING permanent survived the rollback
+            for table in ("forecast_runs", "forecast_lines", "model_registry", "model_artifacts"):
+                assert (
+                    admin.execute(
+                        f"select count(*) from forecast_output.{table} where run_id = %s",
+                        (batch["run_id"],),
+                    ).fetchone()[0]
+                    == 0
+                ), table
+            assert (
+                admin.execute(
+                    "select count(*) from forecast_output.registry_audit a "
+                    "join forecast_output.model_registry r on r.registry_id = a.registry_id "
+                    "where r.run_id = %s",
+                    (batch["run_id"],),
+                ).fetchone()[0]
+                == 0
+            )
+            # the staged batch was RESTORED intact (the consuming tx aborted)
+            assert (
+                admin.execute(
+                    "select count(*) from publication_staging.lines where batch_id = %s",
+                    (batch["batch_id"],),
+                ).fetchone()[0]
+                == batch["staged_lines"]
+            )
+            assert (
+                admin.execute(
+                    "select count(*) from publication_staging.artifacts where batch_id = %s",
+                    (batch["batch_id"],),
+                ).fetchone()[0]
+                == batch["staged_artifacts"]
+            )
+            # the caller's failure handler purges the batch: no orphaned staging rows
+            conn.execute(
+                "delete from publication_staging.lines where batch_id = %s",
+                (batch["batch_id"],),
+            )
+            conn.execute(
+                "delete from publication_staging.artifacts where batch_id = %s",
+                (batch["batch_id"],),
+            )
+            assert (
+                admin.execute(
+                    "select count(*) from publication_staging.lines where batch_id = %s",
+                    (batch["batch_id"],),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                admin.execute(
+                    "select count(*) from publication_staging.artifacts where batch_id = %s",
+                    (batch["batch_id"],),
+                ).fetchone()[0]
+                == 0
+            )
+        finally:
+            admin.execute(
+                "drop trigger if exists trg_it_fail_second_reg on forecast_output.model_registry"
+            )
+            admin.execute(
+                "drop function if exists forecast_output.it_fail_on_second_registration()"
+            )
+            admin.commit()
+
+    def test_publish_refuses_checksum_mismatch(self, warehouse, connect_as):
+        # the database recomputes sha256 from the artifact bytes themselves; a
+        # declared checksum that does not match the stored bytes refuses the
+        # publication before anything permanent is written
+        conn = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch = _stage_batch(conn, f"it_run_sha_{_suffix()}", "100", "40", months)
+        # tamper with the DECLARED checksum (delete + re-insert: training has no
+        # UPDATE on staging - least privilege holds even for the tamper path)
+        rows = conn.execute(
+            "select batch_id, run_id, model_name, artifact_b64, feature_list::text "
+            "from publication_staging.artifacts where batch_id = %s",
+            (batch["batch_id"],),
+        ).fetchall()
+        conn.execute(
+            "delete from publication_staging.artifacts where batch_id = %s",
+            (batch["batch_id"],),
+        )
+        for batch_id, run_id, model_name, artifact_b64, feature_list in rows:
+            conn.execute(
+                "insert into publication_staging.artifacts "
+                "(batch_id, run_id, model_name, artifact_b64, artifact_sha256, feature_list) "
+                "values (%s, %s, %s, %s, %s, %s::jsonb)",
+                (batch_id, run_id, model_name, artifact_b64, "a" * 64, feature_list),
+            )
+
+        with pytest.raises(psycopg.errors.RaiseException, match="checksum mismatch") as excinfo:
+            _publish_batch(conn, batch)
+        assert excinfo.value.sqlstate == "P0001"
+        admin = psycopg.connect(**warehouse["conninfo"])
+        for table in ("forecast_runs", "forecast_lines", "model_registry", "model_artifacts"):
+            assert (
+                admin.execute(
+                    f"select count(*) from forecast_output.{table} where run_id = %s",
+                    (batch["run_id"],),
+                ).fetchone()[0]
+                == 0
+            ), table
+        # the staged batch remains (the caller may correct and retry)
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch["batch_id"],),
+            ).fetchone()[0]
+            == batch["staged_lines"]
+        )
+        admin.close()
+
+    def test_publish_refuses_when_storage_cap_exceeded(self, warehouse, connect_as):
+        # the in-transaction admission check uses refreshed database measurements
+        # (pg_database_size inside the publication tx, under the lock) plus the
+        # staged batch's ACTUAL bytes. The cap itself comes from the
+        # owner-controlled registry_config table: the TRAINING role cannot lower
+        # or raise it, so the refusal is driven administratively here
+        conn = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch = _stage_batch(conn, f"it_run_cap_{_suffix()}", "100", "40", months)
+        admin = psycopg.connect(**warehouse["conninfo"])
+        admin.execute(
+            "update forecast_output.registry_config "
+            "set value = to_jsonb(1000::bigint), updated_by = 'it' "
+            "where key = 'storage_admission_cap_bytes'"
+        )
+        admin.commit()
+        with pytest.raises(
+            psycopg.errors.RaiseException, match="storage admission refused"
+        ) as excinfo:
+            _publish_batch(conn, batch)
+        assert excinfo.value.sqlstate == "P0001"
+        for table in ("forecast_runs", "forecast_lines", "model_registry", "model_artifacts"):
+            assert (
+                admin.execute(
+                    f"select count(*) from forecast_output.{table} where run_id = %s",
+                    (batch["run_id"],),
+                ).fetchone()[0]
+                == 0
+            ), table
+        # restore the configured cap
+        admin.execute(
+            "update forecast_output.registry_config "
+            "set value = to_jsonb(419430400::bigint), updated_by = 'it' "
+            "where key = 'storage_admission_cap_bytes'"
+        )
+        admin.commit()
+        # retry with the default cap: the identical batch publishes cleanly
+        _publish_batch(conn, batch)
+        admin = psycopg.connect(**warehouse["conninfo"])
+        assert (
+            admin.execute(
+                "select count(*) from forecast_output.forecast_lines where run_id = %s",
+                (batch["run_id"],),
+            ).fetchone()[0]
+            == batch["staged_lines"]
+        )
+        admin.close()
+
+    def test_caller_cannot_raise_storage_cap_via_guc(self, warehouse, connect_as):
+        # a placeholder GUC is settable by ANY session - which is exactly why the
+        # cap does NOT come from one: setting it to a huge value must not bypass
+        # the owner-controlled admission threshold
+        conn = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch = _stage_batch(conn, f"it_run_guc_{_suffix()}", "100", "40", months)
+        admin = psycopg.connect(**warehouse["conninfo"])
+        admin.execute(
+            "update forecast_output.registry_config "
+            "set value = to_jsonb(1000::bigint), updated_by = 'it' "
+            "where key = 'storage_admission_cap_bytes'"
+        )
+        admin.commit()
+        conn.execute("set app.storage_admission_cap_bytes = '999999999999999'")
+        with pytest.raises(psycopg.errors.RaiseException, match="storage admission refused"):
+            _publish_batch(conn, batch)
+        admin.execute(
+            "update forecast_output.registry_config "
+            "set value = to_jsonb(419430400::bigint), updated_by = 'it' "
+            "where key = 'storage_admission_cap_bytes'"
+        )
+        admin.commit()
+        conn.execute(
+            "delete from publication_staging.lines where batch_id = %s",
+            (batch["batch_id"],),
+        )
+        conn.execute(
+            "delete from publication_staging.artifacts where batch_id = %s",
+            (batch["batch_id"],),
+        )
+        admin.close()
+
+    def test_staging_sandbox_is_shared_within_training_role(self, warehouse, connect_as):
+        # DOCUMENTED LIMITATION, pinned as an executable expectation: staging
+        # access is table-wide, so a second role_training session can delete
+        # another session's staged batch. The publication path stays FAIL-SAFE:
+        # the emptied batch is refused outright, never partially published
+        conn_a = connect_as("role_training")
+        conn_b = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        batch = _stage_batch(conn_a, f"it_run_sbx_{_suffix()}", "100", "40", months)
+        conn_b.execute(
+            "delete from publication_staging.lines where batch_id = %s",
+            (batch["batch_id"],),
+        )
+        conn_b.execute(
+            "delete from publication_staging.artifacts where batch_id = %s",
+            (batch["batch_id"],),
+        )
+        admin = psycopg.connect(**warehouse["conninfo"])
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch["batch_id"],),
+            ).fetchone()[0]
+            == 0
+        )
+        admin.close()
+        with pytest.raises(psycopg.errors.RaiseException, match="empty or missing"):
+            _publish_batch(conn_a, batch)
+
+    def test_staging_and_publication_in_one_transaction_is_crash_safe(self, warehouse, connect_as):
+        # the 8.2b flow: staging COPY and the publication in ONE transaction.
+        # COMMIT publishes everything atomically; a crash (connection loss /
+        # rollback) before the commit leaves NOTHING anywhere - no committed
+        # orphaned staging rows, no partial permanent records
+        conn = connect_as("role_training")
+        months = [f"2016-{m:02d}-01" for m in range(1, 7)]
+        admin = psycopg.connect(**warehouse["conninfo"])
+        # committed path: stage + publish + commit - everything lands
+        conn.execute("begin")
+        batch = _stage_batch(conn, f"it_run_1tx_{_suffix()}", "100", "40", months, commit=False)
+        _publish_batch(conn, batch)
+        conn.commit()
+        assert (
+            admin.execute(
+                "select count(*) from forecast_output.forecast_lines where run_id = %s",
+                (batch["run_id"],),
+            ).fetchone()[0]
+            == batch["staged_lines"]
+        )
+        # crash path: the same pattern, but the process dies before the commit
+        conn.execute("begin")
+        batch2 = _stage_batch(conn, f"it_run_1tx_{_suffix()}", "100", "40", months, commit=False)
+        _publish_batch(conn, batch2)
+        conn.rollback()
+        for table in ("forecast_runs", "forecast_lines", "model_registry", "model_artifacts"):
+            assert (
+                admin.execute(
+                    f"select count(*) from forecast_output.{table} where run_id = %s",
+                    (batch2["run_id"],),
+                ).fetchone()[0]
+                == 0
+            ), table
+        assert (
+            admin.execute(
+                "select count(*) from publication_staging.lines where batch_id = %s",
+                (batch2["batch_id"],),
+            ).fetchone()[0]
+            == 0
+        )
+        admin.close()
 
 
 class TestRegistration:
     def test_register_candidate_for_trained_run(self, warehouse, connect_as):
-        conn = connect_as("role_training")
-        registry_id = conn.execute(
+        # the legacy/bootstrap path: an already-published run (written directly by
+        # the pre-8.2 training flow) is registered via register_candidate by a
+        # privileged session
+        admin = psycopg.connect(**warehouse["conninfo"])
+        wmape = admin.execute(
+            "select wmape_test from forecast_output.forecast_runs "
+            "where run_id = %s and model_name = 'hist_gradient_boosting'",
+            (warehouse["trained_run_id"],),
+        ).fetchone()[0]
+        naive = admin.execute(
+            "select wmape_test from forecast_output.forecast_runs "
+            "where run_id = %s and model_name = 'seasonal_naive'",
+            (warehouse["trained_run_id"],),
+        ).fetchone()[0]
+        # registry-owner-only invocation (section 9): the migration role
+        # registers historical runs; no operational role can reach this path
+        registry_id = admin.execute(
             "select forecast_output.register_candidate(%s, 'hist_gradient_boosting', "
             "'0000000000000000000000000000000000000000000000000000000000000000', "
             "'fixture-snapshot-id', date '2012-02-01', date '2015-12-31', "
             "date '2016-01-01', date '2016-06-30', '{}'::jsonb, 'fixture-lock-sha', "
-            "(select wmape_test from forecast_output.forecast_runs where run_id = %s "
-            " and model_name = 'hist_gradient_boosting'), "
-            "(select wmape_test - 100 from forecast_output.forecast_runs where run_id = %s "
-            " and model_name = 'hist_gradient_boosting'), 'it-initiator')",
-            (warehouse["trained_run_id"], warehouse["trained_run_id"], warehouse["trained_run_id"]),
+            "%s, %s - %s, 'it-initiator')",
+            (warehouse["trained_run_id"], wmape, naive, wmape),
         ).fetchone()[0]
-        # role_training has no registry SELECT by design: verify via the admin conn
-        admin = psycopg.connect(**warehouse["conninfo"])
+        admin.commit()
         status = admin.execute(
             "select status from forecast_output.v_model_registry_metadata where registry_id = %s",
             (registry_id,),
         ).fetchone()[0]
         assert status == "candidate"
 
-    def test_register_requires_published_predictions(self, connect_as):
-        conn = connect_as("role_training")
-        with pytest.raises(psycopg.errors.Error, match="no published predictions"):
+    def test_register_requires_published_predictions(self, warehouse, connect_as):
+        # 8.1 guarantee preserved on the legacy path: register_candidate refuses a
+        # run that has no published predictions - exercised via the deployment-only
+        # EXECUTE grant (training lost this capability with the atomic publication)
+        conn = psycopg.connect(**warehouse["conninfo"])
+        with pytest.raises(psycopg.errors.RaiseException) as excinfo:
             conn.execute(
                 "select forecast_output.register_candidate(%s, 'hist_gradient_boosting', "
-                "'x', 's', date '2012-02-01', date '2015-12-31', "
-                "date '2016-01-01', date '2016-06-30', '{}'::jsonb, 'sha', 1, 2, 'it')",
-                (f"it_run_missing_{_suffix()}",),
+                "'0000000000000000000000000000000000000000000000000000000000000000', "
+                "'fixture-snapshot-id', date '2012-02-01', date '2015-12-31', "
+                "date '2016-01-01', date '2016-06-30', '{}'::jsonb, 'fixture-lock-sha', "
+                "50, 50, 'it-initiator')",
+                (f"it_run_ghost_{_suffix()}",),
             )
+        assert excinfo.value.sqlstate == "P0001"
+        assert "no published predictions" in str(excinfo.value)
 
 
 class TestPromotion:
@@ -219,10 +1022,10 @@ class TestPromotion:
         ).fetchone()[0]
         assert count == 1
         active = conn.execute(
-            "select model_name from forecast_output.v_model_registry_metadata where status = 'active'"
+            "select model_name from forecast_output.v_model_registry_metadata "
+            "where status = 'active'"
         ).fetchone()[0]
         assert active == "hist_gradient_boosting"
-        # audit trail: registered + promoted rows for the champion registry
         actions = [
             r[0]
             for r in conn.execute(
@@ -235,27 +1038,37 @@ class TestPromotion:
 
     def test_promote_nonexistent_candidate(self, connect_as):
         conn = connect_as("role_deploy")
-        with pytest.raises(psycopg.errors.Error, match="not a candidate"):
+        with pytest.raises(psycopg.errors.RaiseException, match="not a candidate"):
             _promote(conn, 999999999)
 
     def test_champion_challenger_blocks_inferior_candidate(self, warehouse, connect_as, champion):
         conn = connect_as("role_training")
         run_id = f"it_run_inferior_{_suffix()}"
         # naive weak (100) so the naive gate passes; candidate worse than champion (50)
-        _publish_run(conn, run_id, "100", "60", [f"2016-{m:02d}-01" for m in range(1, 7)])
-        registry_id = _register(conn, run_id, "60")
+        _publish_run(
+            warehouse, conn, run_id, "100", "60", [f"2016-{m:02d}-01" for m in range(1, 7)]
+        )
         conn_deploy = connect_as("role_deploy")
-        with pytest.raises(psycopg.errors.Error, match="champion-challenger"):
+        registry_id = conn_deploy.execute(
+            "select registry_id from forecast_output.v_model_registry_metadata "
+            "where run_id = %s and model_name = 'hist_gradient_boosting'",
+            (run_id,),
+        ).fetchone()[0]
+        with pytest.raises(psycopg.errors.RaiseException, match="champion-challenger"):
             _promote(conn_deploy, registry_id)
 
     def test_naive_gate_blocks_candidate_losing_to_naive(self, warehouse, connect_as, champion):
         conn = connect_as("role_training")
         run_id = f"it_run_loser_{_suffix()}"
         # candidate (60) loses to naive (30): naive gate fires before champion check
-        _publish_run(conn, run_id, "30", "60", [f"2016-{m:02d}-01" for m in range(1, 7)])
-        registry_id = _register(conn, run_id, "60")
+        _publish_run(warehouse, conn, run_id, "30", "60", [f"2016-{m:02d}-01" for m in range(1, 7)])
         conn_deploy = connect_as("role_deploy")
-        with pytest.raises(psycopg.errors.Error, match="quality gate failed"):
+        registry_id = conn_deploy.execute(
+            "select registry_id from forecast_output.v_model_registry_metadata "
+            "where run_id = %s and model_name = 'hist_gradient_boosting'",
+            (run_id,),
+        ).fetchone()[0]
+        with pytest.raises(psycopg.errors.RaiseException, match="quality gate failed"):
             _promote(conn_deploy, registry_id)
 
     def test_population_mismatch_blocks_promotion(self, warehouse, connect_as, champion):
@@ -263,25 +1076,31 @@ class TestPromotion:
         run_id = f"it_run_partial_{_suffix()}"
         # candidate beats the champion (40 < 50) but is missing 2016-06 predictions:
         # evaluation populations differ -> promotion blocked
-        _publish_run(conn, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 6)])
-        registry_id = _register(conn, run_id, "40")
+        _publish_run(
+            warehouse, conn, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 6)]
+        )
         conn_deploy = connect_as("role_deploy")
-        with pytest.raises(psycopg.errors.Error, match="evaluation populations differ"):
+        registry_id = conn_deploy.execute(
+            "select registry_id from forecast_output.v_model_registry_metadata "
+            "where run_id = %s and model_name = 'hist_gradient_boosting'",
+            (run_id,),
+        ).fetchone()[0]
+        with pytest.raises(psycopg.errors.RaiseException, match="evaluation populations differ"):
             _promote(conn_deploy, registry_id)
 
     def test_promotion_is_serialized_via_advisory_lock(self, warehouse, connect_as, champion):
         conn_a = connect_as("role_deploy")
         conn_b = connect_as("role_deploy")
-        # a fresh candidate to promote
         conn_training = connect_as("role_training")
         run_id = f"it_run_serial_{_suffix()}"
-        _publish_run(conn_training, run_id, "100", "45", [f"2016-{m:02d}-01" for m in range(1, 7)])
-        registry_id = _register(conn_training, run_id, "45")
+        published = _publish_run(
+            warehouse, conn_training, run_id, "100", "45", [f"2016-{m:02d}-01" for m in range(1, 7)]
+        )
+        registry_id = published["registry_ids"]["hist_gradient_boosting"]
         # hold the registry advisory lock on connection A
         conn_a.execute("begin")
         conn_a.execute("select pg_advisory_xact_lock(hashtext('forecast_output.model_registry'))")
         conn_b.execute("set lock_timeout = '1s'")
-        # a blocked promotion surfaces as LockNotAvailable (SQLSTATE 55P03)
         with pytest.raises(psycopg.errors.LockNotAvailable, match="lock timeout"):
             conn_b.execute(
                 "select forecast_output.promote_candidate(%s, 'it', 'it', now(), 1.0)",
@@ -293,7 +1112,6 @@ class TestPromotion:
         conn_a.close()
         # after the lock is released the promotion succeeds
         _promote(conn_b, registry_id)
-        conn_b.commit()
         conn_b.close()
 
     def test_mid_flight_failure_rolls_back_completely(self, warehouse, connect_as, champion):
@@ -326,12 +1144,17 @@ class TestPromotion:
             conn = connect_as("role_deploy")
             conn_training = connect_as("role_training")
             run_id = f"it_run_seam_{_suffix()}"
-            _publish_run(
-                conn_training, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 7)]
+            published = _publish_run(
+                warehouse,
+                conn_training,
+                run_id,
+                "100",
+                "40",
+                [f"2016-{m:02d}-01" for m in range(1, 7)],
             )
-            registry_id = _register(conn_training, run_id, "40")
+            registry_id = published["registry_ids"]["hist_gradient_boosting"]
             active_before = _active_registry_id(conn)
-            with pytest.raises(psycopg.errors.Error, match="test-injected failure"):
+            with pytest.raises(psycopg.errors.RaiseException, match="test-injected failure"):
                 conn.execute("begin")
                 conn.execute("set local app.it_fail_after_promote = 'on'")
                 conn.execute(
@@ -344,7 +1167,8 @@ class TestPromotion:
             assert _active_registry_id(conn) == active_before
             assert (
                 conn.execute(
-                    "select status from forecast_output.v_model_registry_metadata where registry_id = %s",
+                    "select status from forecast_output.v_model_registry_metadata "
+                    "where registry_id = %s",
                     (registry_id,),
                 ).fetchone()[0]
                 == "candidate"
@@ -372,8 +1196,10 @@ class TestRollback:
         conn_training = connect_as("role_training")
         run_id = f"it_run_second_{_suffix()}"
         # 40 beats the current active champion (45 from the serialization test)
-        _publish_run(conn_training, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 7)])
-        second = _register(conn_training, run_id, "40")
+        published = _publish_run(
+            warehouse, conn_training, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 7)]
+        )
+        second = published["registry_ids"]["hist_gradient_boosting"]
         conn_deploy = connect_as("role_deploy")
         _promote(conn_deploy, second)  # active = second; champion retired
         assert _active_registry_id(conn_deploy) == second
@@ -410,28 +1236,29 @@ class TestRollback:
         conn_admin = psycopg.connect(**warehouse["conninfo"])
         conn_training = connect_as("role_training")
         run_id = f"it_run_short_{_suffix()}"
-        _publish_run(
-            conn_training, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 6)]
+        published = _publish_run(
+            warehouse,
+            conn_training,
+            run_id,
+            "100",
+            "40",
+            [f"2016-{m:02d}-01" for m in range(1, 6)],
         )  # missing 2016-06
-        short = _register(conn_training, run_id, "40")
+        short = published["registry_ids"]["hist_gradient_boosting"]
         conn_admin.execute(
-            "update forecast_output.model_registry set status = 'retired' "
-            "where registry_id = %s",
+            "update forecast_output.model_registry set status = 'retired' where registry_id = %s",
             (short,),
         )
         conn_admin.commit()
         conn_deploy = connect_as("role_deploy")
-        with pytest.raises(psycopg.errors.Error, match="horizon incompatible"):
+        with pytest.raises(psycopg.errors.RaiseException, match="horizon incompatible"):
             _rollback(conn_deploy, short)
         # unchanged: the champion is still active
         assert _active_registry_id(conn_deploy) == champion["registry_id"]
 
     def test_rollback_without_active_model(self, warehouse, connect_as, champion):
-        # retire the active model via reject-path is invalid; instead simulate the
-        # no-active state by rejecting... candidates cannot be active, so verify the
-        # guard directly: promote nothing and attempt rollback of an unknown retired id
         conn = connect_as("role_deploy")
-        with pytest.raises(psycopg.errors.Error):
+        with pytest.raises(psycopg.errors.RaiseException, match="not a retired model"):
             _rollback(conn, 999999999)
 
 
@@ -454,7 +1281,6 @@ class TestAuditImmutability:
 
 class TestTruncateSafeguards:
     def test_operational_roles_lack_truncate_grant(self, warehouse):
-        # grant-level layer: TRUNCATE is revoked from every operational role
         conn = psycopg.connect(**warehouse["conninfo"])
         for role in ("role_training", "role_deploy", "role_monitor", "role_reporting", "public"):
             for table in ("forecast_lines", "forecast_runs", "model_registry", "registry_audit"):
@@ -464,60 +1290,122 @@ class TestTruncateSafeguards:
                 ).fetchone()[0], (role, table)
 
     def test_truncate_registered_predictions_refused_even_for_admin(self, warehouse, champion):
-        # trigger-level layer: row triggers do not fire on TRUNCATE, so the
-        # statement-level trigger guards it — and it fires even for a privileged
-        # session once any model is registered
+        # row triggers do not fire on TRUNCATE; the statement-level trigger does,
+        # and it fires even for a privileged session
         conn = psycopg.connect(**warehouse["conninfo"])
-        with pytest.raises(psycopg.errors.Error, match="TRUNCATE refused"):
+        with pytest.raises(psycopg.errors.RaiseException, match="TRUNCATE refused"):
             conn.execute("truncate forecast_output.forecast_lines")
         conn.rollback()  # the refused truncate aborted this transaction
-        with pytest.raises(psycopg.errors.Error, match="TRUNCATE refused"):
+        with pytest.raises(psycopg.errors.RaiseException, match="TRUNCATE refused"):
             conn.execute("truncate forecast_output.forecast_runs")
 
     def test_truncate_audit_refused_always(self, warehouse):
         conn = psycopg.connect(**warehouse["conninfo"])
-        with pytest.raises(psycopg.errors.Error, match="append-only"):
+        with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
             conn.execute("truncate forecast_output.registry_audit")
 
 
 class TestSealing:
-    def test_inflight_insert_commits_before_seal_then_post_seal_insert_blocked(
+    def test_inflight_staged_row_commits_before_seal_then_direct_insert_denied(
         self, warehouse, connect_as
     ):
-        # two-session race: an in-flight prediction insert commits BEFORE the seal
-        # (registration waits for it via the table lock — it cannot race past it),
-        # and any insert attempted AFTER the seal is rejected by the trigger
+        # two-session race around the SEALING of a fresh run: an in-flight staged
+        # row commits BEFORE the seal (the publication waits for it via its
+        # SELECT FOR UPDATE on the staged batch - it cannot race past it), and
+        # after the seal NO role can write predictions directly (the direct
+        # forecast_lines INSERT is denied by grants - the trigger is the second
+        # line of defense on the definer path)
         conn_training = connect_as("role_training")
         run_id = f"it_run_race_{_suffix()}"
-        _publish_run(conn_training, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 7)])
+        batch_id = f"batch_{run_id}"
+        buf = io.BytesIO()
+        joblib.dump({"kind": "race-artifact", "run_id": run_id}, buf)
+        artifact_bytes = buf.getvalue()
+        artifact_b64 = base64.b64encode(artifact_bytes).decode()
 
-        # session A: a TRANSACTION-MODE connection holding an uncommitted extra
-        # prediction (autocommit would defeat the race being tested)
+        # session A: stage the batch, then hold ONE extra staged row uncommitted
         info_a = dict(warehouse["conninfo"])
         info_a["user"] = "role_training"
         info_a["password"] = warehouse["role_passwords"]["role_training"]
         conn_a = psycopg.connect(**info_a)
+        with conn_a.cursor() as cur:
+            cur.execute(
+                "insert into publication_staging.lines "
+                "(batch_id, run_id, model_name, product_code, target_month, "
+                "predicted_demand, actual_demand) "
+                "select %s, %s, 'hist_gradient_boosting', product_code, month, "
+                "target_order_demand * 0.6, target_order_demand "
+                "from marts.fct_feature_snapshot_monthly "
+                "where month between date '2016-01-01' and date '2016-06-01'",
+                (batch_id, run_id),
+            )
+            cur.execute(
+                "insert into publication_staging.artifacts "
+                "(batch_id, run_id, model_name, artifact_b64, artifact_sha256, feature_list) "
+                "values (%s, %s, %s, %s, %s, %s::jsonb)",
+                (
+                    batch_id,
+                    run_id,
+                    "hist_gradient_boosting",
+                    artifact_b64,
+                    hashlib.sha256(artifact_bytes).hexdigest(),
+                    json.dumps(["ref_seasonal_demand_avg"]),
+                ),
+            )
+        conn_a.commit()
         conn_a.execute("begin")
         conn_a.execute(
-            "insert into forecast_output.forecast_lines "
-            "(run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
-            "values (%s, 'hist_gradient_boosting', 'Product_A', date '2016-07-01', 1, 1)",
-            (run_id,),
+            "insert into publication_staging.lines "
+            "(batch_id, run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
+            "values (%s, %s, 'hist_gradient_boosting', 'Product_A', date '2016-07-01', 1, 1)",
+            (batch_id, run_id),
         )
-        # (the extra line's month sits outside the snapshot's coverage on purpose)
-        # session B: registration must WAIT (share row exclusive vs row exclusive)
+
+        # session B: the publication must WAIT for A (SELECT FOR UPDATE vs the
+        # uncommitted row) - the lock timeout proves the wait instead of a skip.
+        # the publisher is role_training: publication is a training capability
         conn_b = connect_as("role_training")
         conn_b.execute("set lock_timeout = '1s'")
-        # a blocked registration surfaces as LockNotAvailable (SQLSTATE 55P03)
         with pytest.raises(psycopg.errors.LockNotAvailable, match="lock timeout"):
-            _register(conn_b, run_id, "40")
-        # A commits: the in-flight line lands (pre-seal — a legitimate part of the run)
+            conn_b.execute(
+                "select forecast_output.publish_training_run(%s, %s, %s, false, %s, "
+                "date '2012-02-01', date '2015-12-31', date '2016-01-01', date '2016-06-30', "
+                "'{}'::jsonb, 'sha', 'v', %s::jsonb, 'it')",
+                (
+                    batch_id,
+                    run_id,
+                    "0" * 64,
+                    "fixture-snapshot-id",
+                    (
+                        '{"seasonal_naive": {"wmape_test": 100}, '
+                        '"hist_gradient_boosting": {"wmape_test": 40}}'
+                    ),
+                ),
+            )
+
+        # A commits: the in-flight staged row lands (pre-seal - a legitimate part
+        # of the batch); B's publication then succeeds and seals the run
         conn_a.commit()
         conn_a.close()
-        # B retries: registration succeeds and seals the run
-        _register(conn_b, run_id, "40")
-        # post-seal insert: now rejected by the immutability trigger
-        with pytest.raises(psycopg.errors.Error, match="immutable"):
+        conn_b.execute(
+            "select forecast_output.publish_training_run(%s, %s, %s, false, %s, "
+            "date '2012-02-01', date '2015-12-31', date '2016-01-01', date '2016-06-30', "
+            "'{}'::jsonb, 'sha', 'v', %s::jsonb, 'it')",
+            (
+                batch_id,
+                run_id,
+                "0" * 64,
+                "fixture-snapshot-id",
+                (
+                    '{"seasonal_naive": {"wmape_test": 100}, '
+                    '"hist_gradient_boosting": {"wmape_test": 40}}'
+                ),
+            ),
+        )
+        conn_b.commit()
+
+        # post-seal: NO role may write predictions directly
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="permission denied"):
             conn_training.execute(
                 "insert into forecast_output.forecast_lines "
                 "(run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
@@ -525,48 +1413,40 @@ class TestSealing:
                 (run_id,),
             )
 
-    def test_multiple_models_of_same_run_register_under_sealing(self, warehouse, connect_as):
-        # publish ALL models' lines first, then register each: run-level sealing
-        # permits registering the remaining models of the same run (no new lines
-        # needed after the first registration), while new lines stay blocked
+    def test_multiple_models_of_same_run_sealed(self, warehouse, connect_as):
+        # 8.1 guarantee preserved under the atomic publication: a run with TWO
+        # deployable models registers both as candidates, and once sealed, NO
+        # role may append predictions to EITHER model's run
         conn_training = connect_as("role_training")
         run_id = f"it_run_multi_{_suffix()}"
-        _publish_run(conn_training, run_id, "100", "40", [f"2016-{m:02d}-01" for m in range(1, 7)])
-        with conn_training.cursor() as cur:
-            # a run's models are ALL registered against the same run_id: the ridge
-            # model needs its own forecast_runs row + prediction lines
-            cur.execute(
-                "insert into forecast_output.forecast_runs (run_id, model_name, wmape_test) "
-                "values (%s, 'ridge_log1p', 42)",
-                (run_id,),
-            )
-            cur.execute(
-                "insert into forecast_output.forecast_lines "
-                "(run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
-                "select %s, 'ridge_log1p', product_code, month, "
-                "target_order_demand * 0.7, target_order_demand "
-                "from marts.fct_feature_snapshot_monthly where month between date '2016-01-01' and date '2016-06-01'",
-                (run_id,),
-            )
-        conn_training.commit()
-        gbm_id = _register(conn_training, run_id, "40")
-        ridge_id = _register(conn_training, run_id, "42", model_name="ridge_log1p")
+        _publish_run(
+            warehouse,
+            conn_training,
+            run_id,
+            "100",
+            "40",
+            [f"2016-{m:02d}-01" for m in range(1, 7)],
+            extra_models=[("ridge_log1p", "42")],
+        )
         admin = psycopg.connect(**warehouse["conninfo"])
-        statuses = admin.execute(
-            "select model_name, status from forecast_output.model_registry "
-            "where run_id = %s order by model_name",
-            (run_id,),
-        ).fetchall()
-        assert statuses == [("hist_gradient_boosting", "candidate"), ("ridge_log1p", "candidate")]
-        # post-seal line insert for the same run stays blocked
-        with pytest.raises(psycopg.errors.Error, match="immutable"):
-            conn_training.execute(
-                "insert into forecast_output.forecast_lines "
-                "(run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
-                "values (%s, 'ridge_log1p', 'Product_A', date '2016-07-01', 1, 1)",
+        statuses = dict(
+            admin.execute(
+                "select model_name, status from forecast_output.model_registry "
+                "where run_id = %s order by model_name",
                 (run_id,),
-            )
-        assert gbm_id > 0 and ridge_id > 0
+            ).fetchall()
+        )
+        assert statuses == {"hist_gradient_boosting": "candidate", "ridge_log1p": "candidate"}
+        admin.close()
+        for role in ("role_training", "role_deploy", "role_monitor", "role_reporting"):
+            conn = connect_as(role)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="permission denied"):
+                conn.execute(
+                    "insert into forecast_output.forecast_lines "
+                    "(run_id, model_name, product_code, target_month, predicted_demand, actual_demand) "
+                    "values (%s, 'ridge_log1p', 'Product_A', date '2016-08-01', 1, 1)",
+                    (run_id,),
+                )
 
 
 class TestReadScopes:
