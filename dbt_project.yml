@@ -15,11 +15,13 @@ models:
       +materialized: view
       +schema: staging
     intermediate:
-      +materialized: view
+      +materialized: table
       +schema: intermediate
+      +grants: {select: ["role_training"]}
     marts:
       +materialized: table
       +schema: marts
+      +grants: {select: ["role_training", "role_monitor", "role_reporting", "role_deploy"]}
     experiments:
       +materialized: table
       +schema: experiments

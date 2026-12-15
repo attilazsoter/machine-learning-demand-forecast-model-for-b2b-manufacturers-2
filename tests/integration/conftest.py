@@ -40,15 +40,142 @@ def _dbt_executable() -> str:
     return str(local) if local.exists() else shutil.which("dbt") or "dbt"
 
 
-def _run_bootstrap(conn: psycopg.Connection) -> None:
-    """Execute scripts/bootstrap_supabase.sql against the ephemeral database."""
-    sql_file = REPO_ROOT / "scripts" / "bootstrap_supabase.sql"
+ROLE_TEST_PASSWORDS = {
+    "role_training": "it-training-pw",
+    "role_deploy": "it-deploy-pw",
+    "role_monitor": "it-monitor-pw",
+    "role_reporting": "it-report-pw",
+}
+
+
+def _split_sql_statements(sql_text: str) -> list[str]:
+    """Split a SQL script into statements, respecting line/block comments,
+    single-quoted strings and dollar-quoted bodies ($$ / $tag$) — required because
+    registry_foundation.sql contains PL/pgSQL function bodies full of semicolons."""
+    import re
+
+    statements: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(sql_text)
+    in_line = in_block = in_squote = False
+    dollar_tag = None
+    while i < n:
+        ch = sql_text[i]
+        if in_line:
+            buf.append(ch)
+            if ch == "\n":
+                in_line = False
+            i += 1
+            continue
+        if in_block:
+            buf.append(ch)
+            if sql_text[i : i + 2] == "*/":
+                buf.append(sql_text[i + 1])
+                i += 2
+                in_block = False
+                continue
+            i += 1
+            continue
+        if in_squote:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and sql_text[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_squote = False
+            i += 1
+            continue
+        if dollar_tag is not None:
+            buf.append(ch)
+            closer = f"${dollar_tag}$"
+            if sql_text[i : i + len(closer)] == closer:
+                buf.append(closer[1:])
+                i += len(closer)
+                dollar_tag = None
+                continue
+            i += 1
+            continue
+        if ch == "-" and sql_text[i : i + 2] == "--":
+            in_line = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "/" and sql_text[i : i + 2] == "/*":
+            in_block = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_squote = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            match = re.match(r"\$[A-Za-z_0-9]*\$", sql_text[i:])
+            if match:
+                dollar_tag = match.group(0)[1:-1]
+                buf.append(match.group(0))
+                i += len(match.group(0))
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            statement = "".join(buf).strip()
+            if statement:
+                statements.append(statement)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _exec_script(conn: psycopg.Connection, path: Path) -> None:
     text = "".join(
-        line for line in sql_file.read_text().splitlines() if not line.strip().startswith("--")
+        line
+        for line in path.read_text().splitlines(keepends=True)
+        if not line.lstrip().startswith("--")
     )
+    statements = _split_sql_statements(text)
     with conn.cursor() as cur:
-        for statement in [s.strip() for s in text.split(";") if s.strip()]:
-            cur.execute(statement)
+        for index, statement in enumerate(statements, start=1):
+            try:
+                cur.execute(statement)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{path.name} statement {index}/{len(statements)} failed: "
+                    f"{statement[:160]!r}"
+                ) from exc
+    conn.commit()
+
+
+def _run_bootstrap(conn: psycopg.Connection) -> None:
+    """Execute scripts/bootstrap_supabase.sql (source schemas + forecast_output)."""
+    _exec_script(conn, REPO_ROOT / "scripts" / "bootstrap_supabase.sql")
+
+
+def _run_foundation(conn: psycopg.Connection) -> None:
+    """Execute scripts/registry_foundation.sql (registry objects, roles, grants).
+
+    Runs AFTER the first dbt build: the foundation grants SELECT on marts.* tables,
+    which only exist once dbt has built them."""
+    _exec_script(conn, REPO_ROOT / "scripts" / "registry_foundation.sql")
+    from psycopg import sql
+
+    with conn.cursor() as cur:
+        for role, password in ROLE_TEST_PASSWORDS.items():
+            # utility statements cannot take bind parameters: compose client-side
+            cur.execute(
+                sql.SQL("alter role {} login password {}").format(
+                    sql.Identifier(role), sql.Literal(password)
+                )
+            )
     conn.commit()
 
 
@@ -99,21 +226,102 @@ def _run_dbt(profiles_dir: Path) -> str:
 
 @pytest.fixture(scope="session")
 def conninfo() -> dict:
-    """Parse TEST_POSTGRES_URL and create a fresh, uniquely named database."""
+    """Parse TEST_POSTGRES_URL and create a fresh, uniquely named database.
+
+    Fail-closed: the URL must reference an APPROVED local loopback address and port
+    (127.0.0.1:5433) — any other host or port is refused, so the tests can never
+    reach the live system or anything external."""
     import psycopg.conninfo
 
-    base = psycopg.conninfo.conninfo_to_dict(os.environ["TEST_POSTGRES_URL"])
+    approved_hosts = {"127.0.0.1", "localhost", "::1"}
+    approved_port = "5433"
+
+    raw = os.environ["TEST_POSTGRES_URL"]
+    base = psycopg.conninfo.conninfo_to_dict(raw)
+    host = str(base.get("host", ""))
+    port = str(base.get("port", "5432"))
+    if host not in approved_hosts:
+        raise RuntimeError(
+            f"TEST_POSTGRES_URL host {host!r} is not an approved local loopback "
+            f"address {sorted(approved_hosts)} - refusing (fail-closed)"
+        )
+    if port != approved_port:
+        raise RuntimeError(
+            f"TEST_POSTGRES_URL port must be {approved_port} (the approved local "
+            f"binding), got {port!r} - refusing (fail-closed)"
+        )
     admin = psycopg.connect(**{**base, "autocommit": True})
     test_dbname = f"df_it_{uuid.uuid4().hex[:8]}"
     with admin.cursor() as cur:
         cur.execute(f'create database "{test_dbname}"')
     admin.close()
     info = {**base, "dbname": test_dbname}
+    check = psycopg.connect(**info)
+    actual = check.execute("select current_database()").fetchone()[0]
+    check.close()
+    if actual != test_dbname:
+        raise RuntimeError(f"ephemeral database not positively identified: connected to {actual!r}")
     yield info
     cleanup = psycopg.connect(**{**base, "autocommit": True})
     with cleanup.cursor() as cur:
         cur.execute(f'drop database if exists "{test_dbname}" with (force)')
     cleanup.close()
+
+
+_AUTHORIZED_TEST_ENV: dict[str, str] = {}
+_CRED_STATE_AT_START: dict[str, str | None] = {}
+
+
+def pytest_configure(config):
+    """Snapshot the test environment at session start: DF_SCRUBBED=1 arms the
+    sanitized-run guard, TEST_POSTGRES_URL is the ONE authorized extra variable
+    (the ephemeral connection string), and the credential variables are recorded
+    so the session-finish guard can detect anything that APPEARED mid-run."""
+    _AUTHORIZED_TEST_ENV.update(
+        {k: v for k, v in os.environ.items() if k in ("TEST_POSTGRES_URL", "DF_SCRUBBED")}
+    )
+    _CRED_STATE_AT_START.update(
+        {
+            name: os.environ.get(name)
+            for name in (
+                "SUPABASE_HOST", "SUPABASE_PORT", "SUPABASE_DB", "SUPABASE_USER",
+                "SUPABASE_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY",
+            )
+        }
+    )
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Sanitized-run guard (DF_SCRUBBED=1): fails if a credential variable APPEARED
+    during the session - i.e. something loaded the canonical .env or another secret
+    source mid-run. Variables already present at session start (a stale shell) are
+    reported as pre-existing, not as a test failure."""
+    if os.environ.get("DF_SCRUBBED") != "1":
+        return
+    sensitive = (
+        "SUPABASE_HOST", "SUPABASE_PORT", "SUPABASE_DB", "SUPABASE_USER",
+        "SUPABASE_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY",
+    )
+    appeared = [
+        name
+        for name in sensitive
+        if _CRED_STATE_AT_START.get(name) in (None, "") and os.environ.get(name)
+    ]
+    if appeared:
+        raise RuntimeError(
+            f"sanitized-run violation: credential variables appeared during the test "
+            f"session: {appeared} (the canonical .env must never be loaded during tests)"
+        )
+    pre_existing = [
+        name
+        for name in sensitive
+        if _CRED_STATE_AT_START.get(name) and os.environ.get(name)
+    ]
+    if pre_existing:
+        print(
+            f"NOTE: credential variables were already present in the shell before the "
+            f"test run (not loaded by the tests): {pre_existing}"
+        )
 
 
 @pytest.fixture(scope="session")
@@ -160,7 +368,8 @@ def fixture_files(tmp_path_factory) -> dict:
 @pytest.fixture(scope="session")
 def warehouse(conninfo, fixture_files, tmp_path_factory):
     """Full end-to-end setup on the ephemeral database:
-    bootstrap -> load fixtures -> dbt build (warehouse) -> training -> dbt build (marts)."""
+    bootstrap -> load fixtures -> dbt build (warehouse) -> registry foundation ->
+    training -> dbt build (marts)."""
     from demand_forecast import data_io, train
 
     conn = psycopg.connect(**conninfo)
@@ -174,9 +383,16 @@ def warehouse(conninfo, fixture_files, tmp_path_factory):
     profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt"), conninfo)
     first_build = _run_dbt(profiles_dir)
 
+    # the foundation grants SELECT on marts.* tables, which only exist after the
+    # first dbt build - so it runs here, not before
+    _run_foundation(conn)
+
     snapshot = train.load_snapshot(conn)
     runs, lines = train.run_training(snapshot)
     train.write_output(conn, runs, lines)
+    trained_run_id = conn.execute(
+        "select run_id from forecast_output.forecast_runs limit 1"
+    ).fetchone()[0]
 
     second_build = _run_dbt(profiles_dir)
     conn.close()
@@ -187,7 +403,29 @@ def warehouse(conninfo, fixture_files, tmp_path_factory):
         "first_build": first_build,
         "second_build": second_build,
         "runs": runs,
+        "trained_run_id": trained_run_id,
+        "role_passwords": ROLE_TEST_PASSWORDS,
     }
+
+
+@pytest.fixture(scope="session")
+def connect_as(warehouse: dict):
+    """Fixture: connect to the ephemeral database AS one of the operational roles.
+
+    autocommit=True: every statement commits immediately, so a failed function call
+    can never leave an aborted transaction holding the registry advisory lock (the
+    hang class observed in earlier runs). Tests needing multi-statement transactions
+    open explicit BEGIN blocks on their own connections."""
+
+    def _connect(role: str) -> psycopg.Connection:
+        info = dict(warehouse["conninfo"])
+        info["user"] = role
+        info["password"] = warehouse["role_passwords"][role]
+        conn = psycopg.connect(**info)
+        conn.autocommit = True
+        return conn
+
+    return _connect
 
 
 def query(warehouse: dict, sql: str):

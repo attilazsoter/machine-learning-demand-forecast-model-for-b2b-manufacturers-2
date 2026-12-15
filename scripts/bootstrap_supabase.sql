@@ -39,3 +39,26 @@ create table if not exists forecast_output.forecast_lines (
 -- grant usage, create on schema staging, intermediate, marts to dbt_bot;
 -- grant usage on schema raw_kaggle, raw_supply, forecast_output to dbt_bot;
 -- grant select on all tables in schema raw_kaggle, raw_supply, forecast_output to dbt_bot;
+
+-- ---------------------------------------------------------------------------
+-- Phase 8 operational roles (created here so they exist BEFORE the first dbt
+-- build, whose grants config references them). Passwords are set at deployment
+-- time (stage III) or by the ephemeral test harness - never in this file.
+-- ---------------------------------------------------------------------------
+do $$ begin
+  if not exists (select 1 from pg_roles where rolname = 'registry_owner') then
+    create role registry_owner nologin;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'role_training') then
+    create role role_training nologin;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'role_deploy') then
+    create role role_deploy nologin;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'role_monitor') then
+    create role role_monitor nologin;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'role_reporting') then
+    create role role_reporting nologin;
+  end if;
+end $$;
