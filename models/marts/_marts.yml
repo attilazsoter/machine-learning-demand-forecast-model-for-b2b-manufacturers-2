@@ -101,7 +101,11 @@ models:
                 values: ['train', 'test', 'excluded']
 
   - name: fct_forecast_monthly
-    description: Model predictions per run x model x product x target month.
+    description: >
+      Model predictions per run x model x product x target month, for the
+      latest published run only (8.2c interim serving; see
+      int_latest_published_run - Step 8.3 replaces recency-based serving
+      with registry-gated serving of the active model).
     columns:
       - name: run_id
         tests: [not_null]
@@ -117,7 +121,8 @@ models:
 
   - name: fct_forecast_accuracy_monthly
     description: >
-      Forecast accuracy at product x month x model grain, with per-row absolute
+      Forecast accuracy at product x month x model grain for the latest
+      published run only (8.2c interim serving), with per-row absolute, with per-row absolute
       percentage error where actual > 0 (aggregate accuracy uses WMAPE - see
       docs/metrics.md - because MAPE is unusable with zero-demand months).
     columns:

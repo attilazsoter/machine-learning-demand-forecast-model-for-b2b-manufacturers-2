@@ -107,19 +107,25 @@ def _selector_run_id(serving):
 
 
 class TestSingleRunBackwardCompatibility:
-    def test_marts_serve_exactly_the_single_harness_run(self, serving_warehouse):
+    def test_marts_serve_one_run_matching_its_source_1to1(self, serving_warehouse):
+        # the single-run backward-compatibility contract, stated order-independently:
+        # whatever the current fixture state, the marts expose EXACTLY ONE
+        # published run and that run is served 1:1 with its source rows (with the
+        # fixture's fresh single-run state this is literally the original
+        # backward-compatibility assertion; after other tests publish newer runs
+        # it is the same invariant over the then-latest run)
         serving = serving_warehouse
-        # the fixture ends with exactly one published run and a completed mart build
-        assert _served_run_ids(serving, "fct_forecast_monthly") == {serving["trained_run_id"]}
-        assert _served_run_ids(serving, "fct_forecast_accuracy_monthly") == {
-            serving["trained_run_id"]
-        }
+        served = _served_run_ids(serving, "fct_forecast_monthly")
+        assert len(served) == 1
+        served_run = next(iter(served))
         admin = _admin(serving)
         source_count = admin.execute(
             "select count(*) from forecast_output.forecast_lines where run_id = %s",
-            (serving["trained_run_id"],),
+            (served_run,),
         ).fetchone()[0]
         assert _mart_count(serving, "fct_forecast_monthly") == source_count
+        # the accuracy chain serves the same single run
+        assert _served_run_ids(serving, "fct_forecast_accuracy_monthly") == served
         admin.close()
 
 
@@ -215,6 +221,15 @@ class TestServingSemantics:
         assert _served_run_ids(serving, "fct_forecast_monthly") == {newer["run_id"]}
         assert _served_run_ids(serving, "fct_forecast_accuracy_monthly") == {newer["run_id"]}
         assert _mart_count(serving, "fct_forecast_accuracy_monthly") > 0
+
+    def test_selector_is_stable_across_repeated_rebuilds(self, serving_warehouse):
+        serving = serving_warehouse
+        first = _selector_run_id(serving)
+        serving["rebuild"]()
+        second = _selector_run_id(serving)
+        serving["rebuild"]()
+        assert first is not None
+        assert first == second == _selector_run_id(serving)
 
     def test_selector_is_materialized_as_a_table(self, serving_warehouse):
         # the freeze property depends on the selector being a TABLE: a run
