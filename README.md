@@ -98,8 +98,9 @@ psql "$SUPABASE_CONNECTION_STRING" -f scripts/bootstrap_supabase.sql
 # 3. build the warehouse (all tests run as part of build)
 .venv/bin/dbt build --profiles-dir .
 
-# 4. train + publish forecasts
+# 4. train + publish forecasts, then refresh the serving marts
 .venv/bin/python training/train.py
+.venv/bin/dbt build --profiles-dir . --select int_latest_published_run+
 
 # 5. docs
 .venv/bin/dbt docs generate --profiles-dir . && .venv/bin/dbt docs serve --profiles-dir .
@@ -128,13 +129,22 @@ every cleaning rule it motivated lives in dbt.
 - The synthetic supply side encodes *a* plausible replenishment policy, not the
   manufacturer's real one — every number it produces is explainable from the flow
   equations in `docs/metrics.md`.
-- **Multiple coexisting runs vs. the serving marts (temporary, until Step 8.2c):**
-  since 8.2b every training run is appended (never truncated), so `forecast_lines`
-  accumulates one full prediction set per run. The forecast-serving marts
-  (`fct_forecast_monthly`, `fct_forecast_accuracy_monthly`) currently aggregate over
-  ALL runs — a refresh after a second run would double-count overlapping weeks in
-  Power BI. The active-run serving views that make the marts single-valued land in
-  8.2c; until then, treat a post-re-run mart refresh as intentionally not served.
+- **Serving = the latest published run (interim, until Step 8.3):** since 8.2b every
+  training run is appended (never truncated). `int_latest_published_run` (8.2c,
+  materialized as a table) selects the run the serving marts expose — `trained_at`
+  DESC, then `run_id` DESC (deterministic, not necessarily chronological: run ids
+  end in a random suffix). After publishing a new run, run the coordinated rebuild
+  to make it visible:
+  `dbt build --select int_latest_published_run+` (the selector plus both downstream
+  chains: `fct_forecast_monthly` and `fct_forecast_accuracy_monthly`).
+  This is recency-based serving, **not deployment approval** — Step 8.3 replaces it
+  with registry-gated serving of the active model.
+  **Concurrency limitations (documented, no orchestration added):** within one
+  coordinated rebuild both chains consume the same frozen selection; concurrent
+  independent rebuilds can interleave and briefly expose mixed states across the
+  two marts; because the marts are tables, an external reader may see one mart
+  refreshed and the other stale for the duration of a rebuild. Publication without
+  a rebuild leaves the served results unchanged by design.
 
 ## Model registry & provenance
 

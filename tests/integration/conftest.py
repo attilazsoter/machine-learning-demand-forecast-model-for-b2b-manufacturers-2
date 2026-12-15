@@ -149,8 +149,7 @@ def _exec_script(conn: psycopg.Connection, path: Path) -> None:
                 cur.execute(statement)
             except Exception as exc:
                 raise RuntimeError(
-                    f"{path.name} statement {index}/{len(statements)} failed: "
-                    f"{statement[:160]!r}"
+                    f"{path.name} statement {index}/{len(statements)} failed: {statement[:160]!r}"
                 ) from exc
     conn.commit()
 
@@ -202,18 +201,21 @@ demand_plan:
     return directory
 
 
-def _run_dbt(profiles_dir: Path) -> str:
+def _run_dbt(profiles_dir: Path, select: str | None = None) -> str:
+    command = [
+        _dbt_executable(),
+        "build",
+        "--profiles-dir",
+        str(profiles_dir),
+        "--target-path",
+        str(profiles_dir / "target"),
+        "--threads",
+        "2",
+    ]
+    if select is not None:
+        command += ["--select", select]
     result = subprocess.run(  # noqa: PLW1510 - returncode is asserted with a custom error below
-        [
-            _dbt_executable(),
-            "build",
-            "--profiles-dir",
-            str(profiles_dir),
-            "--target-path",
-            str(profiles_dir / "target"),
-            "--threads",
-            "2",
-        ],
+        command,
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -284,8 +286,13 @@ def pytest_configure(config):
         {
             name: os.environ.get(name)
             for name in (
-                "SUPABASE_HOST", "SUPABASE_PORT", "SUPABASE_DB", "SUPABASE_USER",
-                "SUPABASE_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY",
+                "SUPABASE_HOST",
+                "SUPABASE_PORT",
+                "SUPABASE_DB",
+                "SUPABASE_USER",
+                "SUPABASE_PASSWORD",
+                "KAGGLE_USERNAME",
+                "KAGGLE_KEY",
             )
         }
     )
@@ -299,8 +306,13 @@ def pytest_sessionfinish(session, exitstatus):
     if os.environ.get("DF_SCRUBBED") != "1":
         return
     sensitive = (
-        "SUPABASE_HOST", "SUPABASE_PORT", "SUPABASE_DB", "SUPABASE_USER",
-        "SUPABASE_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY",
+        "SUPABASE_HOST",
+        "SUPABASE_PORT",
+        "SUPABASE_DB",
+        "SUPABASE_USER",
+        "SUPABASE_PASSWORD",
+        "KAGGLE_USERNAME",
+        "KAGGLE_KEY",
     )
     appeared = [
         name
@@ -313,9 +325,7 @@ def pytest_sessionfinish(session, exitstatus):
             f"session: {appeared} (the canonical .env must never be loaded during tests)"
         )
     pre_existing = [
-        name
-        for name in sensitive
-        if _CRED_STATE_AT_START.get(name) and os.environ.get(name)
+        name for name in sensitive if _CRED_STATE_AT_START.get(name) and os.environ.get(name)
     ]
     if pre_existing:
         print(
@@ -365,14 +375,14 @@ def fixture_files(tmp_path_factory) -> dict:
     }
 
 
-@pytest.fixture(scope="session")
-def warehouse(conninfo, fixture_files, tmp_path_factory):
-    """Full end-to-end setup on the ephemeral database:
+def _provision_warehouse(info: dict, fixture_files: dict, tmp_path_factory) -> tuple[dict, Path]:
+    """Provision a complete warehouse inside an ALREADY-CREATED database:
     bootstrap -> load fixtures -> dbt build (warehouse) -> registry foundation ->
-    training -> dbt build (marts)."""
+    training (legacy write_output) -> dbt build (marts). Used by the shared
+    `warehouse` fixture and by the isolated `serving_warehouse` fixture."""
     from demand_forecast import data_io, train
 
-    conn = psycopg.connect(**conninfo)
+    conn = psycopg.connect(**info)
     _run_bootstrap(conn)
 
     kaggle = pd.read_csv(fixture_files["kaggle_path"], dtype=str)
@@ -380,7 +390,7 @@ def warehouse(conninfo, fixture_files, tmp_path_factory):
     data_io.copy_frame(conn, kaggle, "raw_kaggle", "order_history")
     data_io.copy_frame(conn, supply, "raw_supply", "demand_attributes")
 
-    profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt"), conninfo)
+    profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt"), info)
     first_build = _run_dbt(profiles_dir)
 
     # the foundation grants SELECT on marts.* tables, which only exist after the
@@ -397,8 +407,8 @@ def warehouse(conninfo, fixture_files, tmp_path_factory):
     second_build = _run_dbt(profiles_dir)
     conn.close()
 
-    return {
-        "conninfo": conninfo,
+    result = {
+        "conninfo": info,
         "expected": fixture_files["expected"],
         "first_build": first_build,
         "second_build": second_build,
@@ -406,6 +416,89 @@ def warehouse(conninfo, fixture_files, tmp_path_factory):
         "trained_run_id": trained_run_id,
         "role_passwords": ROLE_TEST_PASSWORDS,
     }
+    return result, profiles_dir
+
+
+@pytest.fixture(scope="session")
+def warehouse(conninfo, fixture_files, tmp_path_factory):
+    """Full end-to-end setup on the ephemeral database (see _provision_warehouse)."""
+    result, _profiles_dir = _provision_warehouse(conninfo, fixture_files, tmp_path_factory)
+    return result
+
+
+@pytest.fixture(scope="session")
+def serving_warehouse(conninfo, fixture_files, tmp_path_factory):
+    """A SECOND disposable database for the 8.2c serving tests.
+
+    Published and registered training runs are immutable (database-enforced), so
+    the serving scenarios - which publish additional runs and rebuild the marts -
+    must not run against the shared `warehouse` (they would pollute it and
+    depend on execution order). This fixture provisions an independent
+    throwaway database with the identical lifecycle and drops it on teardown."""
+    import psycopg.conninfo
+
+    base = {k: v for k, v in conninfo.items() if k != "dbname"}
+    admin = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
+    serving_dbname = f"df_it_{uuid.uuid4().hex[:8]}"
+    with admin.cursor() as cur:
+        cur.execute(f'create database "{serving_dbname}"')
+    admin.close()
+
+    serving_info = {**conninfo, "dbname": serving_dbname}
+    result, profiles_dir = _provision_warehouse(serving_info, fixture_files, tmp_path_factory)
+    result["profiles_dir"] = profiles_dir
+
+    def rebuild(selector: str = "int_latest_published_run+") -> str:
+        """Coordinated rebuild: the selector covers the run selection and BOTH
+        downstream reporting chains, in dbt's dependency order."""
+        return _run_dbt(profiles_dir, select=selector)
+
+    result["rebuild"] = rebuild
+    yield result
+
+    cleanup = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
+    with cleanup.cursor() as cur:
+        cur.execute(f'drop database if exists "{serving_dbname}" with (force)')
+    cleanup.close()
+
+
+@pytest.fixture(scope="session")
+def empty_warehouse(conninfo, fixture_files, tmp_path_factory):
+    """Warehouse-layer-only database (bootstrap + fixtures + first dbt build),
+    NO training: the pre-training state in which no published runs exist. The
+    8.2c serving marts must build successfully and be empty here. Runs in its
+    OWN throwaway database - the shared conninfo database is already fully
+    provisioned by the `warehouse` fixture when tests run later in a session."""
+    from demand_forecast import data_io
+
+    base = {k: v for k, v in conninfo.items() if k != "dbname"}
+    admin = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
+    empty_dbname = f"df_it_{uuid.uuid4().hex[:8]}"
+    with admin.cursor() as cur:
+        cur.execute(f'create database "{empty_dbname}"')
+    admin.close()
+
+    info = {**conninfo, "dbname": empty_dbname}
+    conn = psycopg.connect(**info)
+    _run_bootstrap(conn)
+    kaggle = pd.read_csv(fixture_files["kaggle_path"], dtype=str)
+    supply = pd.read_csv(fixture_files["supply_path"], dtype=str)
+    data_io.copy_frame(conn, kaggle, "raw_kaggle", "order_history")
+    data_io.copy_frame(conn, supply, "raw_supply", "demand_attributes")
+    profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt-empty"), info)
+    first_build = _run_dbt(profiles_dir)
+    conn.close()
+    yield {
+        "conninfo": info,
+        "first_build": first_build,
+        "profiles_dir": profiles_dir,
+        "role_passwords": ROLE_TEST_PASSWORDS,
+    }
+
+    cleanup = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
+    with cleanup.cursor() as cur:
+        cur.execute(f'drop database if exists "{empty_dbname}" with (force)')
+    cleanup.close()
 
 
 @pytest.fixture(scope="session")

@@ -69,8 +69,26 @@ models:
           demand two months back, zero-coalesced. Opening-of-month basis.
         tests: [not_null]
 
+  - name: int_latest_published_run
+    description: >
+      Interim latest-published-run selection (8.2c): the single run the serving
+      marts expose, chosen by trained_at DESC then run_id DESC. Materialized as
+      a TABLE so one coordinated rebuild freezes the selection for both
+      downstream chains; the run_id tie-break is deterministic but not
+      necessarily chronological (random suffix). Recency-based serving is an
+      interim mechanism, NOT deployment approval - Step 8.3 replaces it with
+      registry-gated serving of the active model.
+    columns:
+      - name: run_id
+        tests: [not_null, unique]
+      - name: trained_at
+        tests: [not_null]
+
   - name: int_forecast_lines
-    description: Typed view over the ML handoff table (run x model x product x month predictions).
+    description: >
+      Typed view over the ML handoff table (run x model x product x month
+      predictions), filtered to the latest published run (8.2c); historical
+      runs remain untouched in forecast_output.
     columns:
       - name: run_id
         tests: [not_null]
