@@ -50,6 +50,8 @@ create table if not exists forecast_output.model_registry (
     artifact             bytea,                   -- joblib bytes; NULL for legacy bootstrap rows
     artifact_sha256      text,                    -- checksum; load requires match + envelope check
     legacy               boolean not null default false,  -- true for pre-registry bootstrap rows
+    git_dirty            boolean not null default false,  -- 8.2b: trained on a dirty working tree
+    generator_version    text,                    -- 8.2b: pipeline version that produced the run
     wmape_test           numeric,                 -- test-window WMAPE from the run
     fva                  numeric,                 -- forecast value added vs seasonal naive
     registered_at        timestamptz not null default now(),
@@ -58,6 +60,10 @@ create table if not exists forecast_output.model_registry (
     constraint ux_registry_run_model unique (run_id, model_name),
     constraint ck_artifact_checksum check (artifact is null or artifact_sha256 is not null)
 );
+
+-- 8.2b provenance columns for databases provisioned before 8.2b (idempotent)
+alter table forecast_output.model_registry add column if not exists git_dirty boolean not null default false;
+alter table forecast_output.model_registry add column if not exists generator_version text;
 
 create table if not exists forecast_output.registry_audit (
     audit_id        bigserial primary key,
@@ -103,6 +109,7 @@ create index if not exists ix_registry_audit_registry
 create view forecast_output.v_model_registry_metadata as
 select registry_id, run_id, model_name, status, git_commit_sha, training_snapshot_id,
        train_period, test_period, hyperparameters, dependency_lock_sha, legacy,
+       git_dirty, generator_version,
        wmape_test, fva, registered_at, approved_by, approval_ref
 from forecast_output.model_registry;
 
@@ -284,6 +291,7 @@ declare
     v_run_id        text;
     v_model_name    text;
     v_wmape         numeric;
+    v_git_dirty     boolean;
     v_active_id     bigint;
     v_active_run    text;
     v_active_model  text;
@@ -300,13 +308,21 @@ begin
     lock table forecast_output.forecast_lines, forecast_output.forecast_runs
         in share row exclusive mode;
 
-    select status, run_id, model_name, wmape_test
-      into v_status, v_run_id, v_model_name, v_wmape
+    select status, run_id, model_name, wmape_test, git_dirty
+      into v_status, v_run_id, v_model_name, v_wmape, v_git_dirty
     from forecast_output.model_registry
     where registry_id = p_registry_id;
     if not found or v_status is distinct from 'candidate' then
         raise exception 'registry_id % is not a candidate (status: %)',
                         p_registry_id, coalesce(v_status, 'missing');
+    end if;
+
+    -- deployment eligibility (8.2b): a candidate trained on a dirty working tree
+    -- is experimental only - its provenance (exact code state) is not reproducible,
+    -- so it can never be promoted to the active production model
+    if v_git_dirty then
+        raise exception 'deployment-ineligible: candidate % was trained on a dirty working tree',
+                        p_registry_id;
     end if;
 
     select wmape_test::text::float8 into v_naive_wmape
@@ -728,12 +744,14 @@ begin
         insert into forecast_output.model_registry (
             run_id, model_name, status, git_commit_sha, training_snapshot_id,
             train_period, test_period, hyperparameters, dependency_lock_sha,
+            git_dirty, generator_version,
             wmape_test, fva
         ) values (
             p_run_id, v_model, 'candidate', p_git_commit_sha, p_training_snapshot_id,
             daterange(p_train_start, p_train_end + 1, '[)'),
             daterange(p_test_start,  p_test_end  + 1, '[)'),
             p_hyperparameters, p_dependency_lock_sha,
+            p_git_dirty, p_generator_version,
             (v_metrics ->> 'wmape_test')::numeric,
             (v_metrics ->> 'fva')::numeric
         );

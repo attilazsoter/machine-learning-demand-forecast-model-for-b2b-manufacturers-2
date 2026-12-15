@@ -128,3 +128,36 @@ every cleaning rule it motivated lives in dbt.
 - The synthetic supply side encodes *a* plausible replenishment policy, not the
   manufacturer's real one — every number it produces is explainable from the flow
   equations in `docs/metrics.md`.
+- **Multiple coexisting runs vs. the serving marts (temporary, until Step 8.2c):**
+  since 8.2b every training run is appended (never truncated), so `forecast_lines`
+  accumulates one full prediction set per run. The forecast-serving marts
+  (`fct_forecast_monthly`, `fct_forecast_accuracy_monthly`) currently aggregate over
+  ALL runs — a refresh after a second run would double-count overlapping weeks in
+  Power BI. The active-run serving views that make the marts single-valued land in
+  8.2c; until then, treat a post-re-run mart refresh as intentionally not served.
+
+## Model registry & provenance
+
+Every training run publishes through one database transaction
+(`forecast_output.publish_training_run`): the prediction lines are COPY-ed into a
+staging loading dock, the serialized model artifacts are checksum-verified
+(sha256 recomputed database-side from the stored bytes), both deployable models are
+registered as candidates, audit rows are appended and the staged batch is cleared.
+A crash or connection loss before the commit leaves nothing anywhere.
+
+Each candidate carries its provenance: the exact Git commit it was trained on,
+whether the working tree was dirty, a deterministic SHA-256 fingerprint of the
+feature-snapshot content (identifies the data; the data itself lives in the
+dbt-built snapshot), the sha256 of `uv.lock`, the pipeline generator version and
+the actual train/test month bounds.
+
+**Dirty-tree policy:** a dirty working tree makes a run *experimental* —
+`train.py` refuses it in release mode; `--allow-dirty` publishes it for research
+with `git_dirty = true` recorded, and the registry's promotion gate refuses such
+candidates as deployment-ineligible: they can never become the active production
+model.
+
+**Generated artifacts & secrets:** `dbt target/` directories and `.env` are
+gitignored and must stay that way. dbt manifests embed environment values resolved
+at build time and `.env` holds real credentials — neither may ever be committed or
+uploaded as CI artifacts without sanitization.

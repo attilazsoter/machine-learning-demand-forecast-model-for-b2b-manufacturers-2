@@ -49,19 +49,38 @@ def load_dotenv(path: Path | None = None, override: bool = False) -> dict[str, s
     return loaded
 
 
-def connect() -> psycopg.Connection:
-    """Open a validated TLS connection; raises KeyError naming the missing variable."""
+def connect(role: str | None = None) -> psycopg.Connection:
+    """Open a validated TLS connection; raises KeyError naming the missing variable.
+
+    role=None (default): SUPABASE_USER/SUPABASE_PASSWORD - administrative and
+    migration contexts. role="role_training": the OPERATIONAL training identity -
+    the user name is the role itself and the password comes from
+    SUPABASE_TRAINING_PASSWORD; the training pipeline never needs deployment or
+    registry-owner credentials."""
     load_dotenv()
-    missing = [v for v in _REQUIRED_VARS if not os.environ.get(v)]
-    if missing:
-        raise KeyError(f"missing Supabase connection variables: {missing} (see .env.example)")
+    if role is None:
+        missing = [v for v in _REQUIRED_VARS if not os.environ.get(v)]
+        if missing:
+            raise KeyError(
+                f"missing Supabase connection variables: {missing} (see .env.example)"
+            )
+        user = os.environ["SUPABASE_USER"]
+        password = os.environ["SUPABASE_PASSWORD"]
+    else:
+        if not os.environ.get("SUPABASE_TRAINING_PASSWORD"):
+            raise KeyError(
+                "missing Supabase connection variable: SUPABASE_TRAINING_PASSWORD "
+                f"(required for role={role}; see .env.example)"
+            )
+        user = role
+        password = os.environ["SUPABASE_TRAINING_PASSWORD"]
     return psycopg.connect(
         host=os.environ["SUPABASE_HOST"],
         port=int(os.environ.get("SUPABASE_PORT", "5432")),
         dbname=os.environ.get("SUPABASE_DB", "postgres"),
-        user=os.environ["SUPABASE_USER"],
-        password=os.environ["SUPABASE_PASSWORD"],
-        sslmode="require",
+        user=user,
+        password=password,
+        sslmode=os.environ.get("SUPABASE_SSLMODE", "require"),
         options="-c statement_timeout=0",
         connect_timeout=15,
     )

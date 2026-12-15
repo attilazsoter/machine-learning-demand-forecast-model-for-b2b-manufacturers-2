@@ -34,18 +34,27 @@ def admission_decision(used_bytes: int, cap_bytes: int, projected_bytes: int) ->
 
 def measured_usage(conn) -> dict:
     """Live database size plus the per-relation sizes of the publication targets
-    (indexes and TOAST included via pg_total_relation_size)."""
-    rows = conn.execute(
-        """
-        select c.relname, pg_total_relation_size(c.oid)
-        from pg_class c
-        join pg_namespace n on n.oid = c.relnamespace
-        where n.nspname = 'forecast_output' and c.relkind = 'r'
-        """
-    ).fetchall()
+    (indexes and TOAST included via pg_total_relation_size). Best-effort: a
+    caller without per-relation visibility gets the database size only - the
+    authoritative admission check runs inside the publication transaction with
+    owner privileges."""
+    import psycopg
+
+    database_bytes = conn.execute(
+        "select pg_database_size(current_database())"
+    ).fetchone()[0]
+    try:
+        rows = conn.execute(
+            """
+            select c.relname, pg_total_relation_size(c.oid)
+            from pg_class c
+            join pg_namespace n on n.oid = c.relnamespace
+            where n.nspname = 'forecast_output' and c.relkind = 'r'
+            """
+        ).fetchall()
+    except psycopg.errors.InsufficientPrivilege:
+        rows = []
     return {
-        "database_bytes": conn.execute(
-            "select pg_database_size(current_database())"
-        ).fetchone()[0],
+        "database_bytes": database_bytes,
         "relations": {name: size for name, size in rows},
     }
