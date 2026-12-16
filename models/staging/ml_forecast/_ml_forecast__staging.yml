@@ -11,6 +11,12 @@ sources:
         description: One row per training run / model with its fit parameters and metrics.
       - name: forecast_lines
         description: One row per run x model x product x target month prediction.
+      - name: v_model_registry_metadata
+        description: >
+          The registry's sanctioned read surface (the card catalogue; serialized
+          artifact bytes excluded by design). dbt consumes the registry ONLY
+          through this view - least privilege: no direct registry-table,
+          artifact or promotion/rollback access for the transformation layer.
 
 models:
   - name: stg_ml__forecast_runs
@@ -26,6 +32,25 @@ models:
                 values: ['seasonal_naive', 'ridge_log1p', 'hist_gradient_boosting']
       - name: wmape_test
         description: Test-set WMAPE (%) reported by the training run.
+
+  - name: stg_ml__model_registry
+    description: >
+      1:1 staging view of forecast_output.v_model_registry_metadata - the
+      registry metadata cards dbt is allowed to see (no artifact bytes, no
+      direct base-table access).
+    columns:
+      - name: registry_id
+        tests: [not_null]
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['candidate', 'active', 'retired', 'rejected']
 
   - name: stg_ml__forecast_lines
     description: 1:1 staging view of forecast_output.forecast_lines.

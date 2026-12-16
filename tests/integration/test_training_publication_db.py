@@ -180,6 +180,10 @@ class TestPublicationPath:
         snapshot = train.load_snapshot(conn)
         run_id = f"run_loss_{uuid.uuid4().hex[:8]}"
         batch_id = f"batch_{run_id}"
+        # the declared windows and the staged panel must match the trusted
+        # snapshot's splits exactly (the trusted-metric validation enforces it)
+        train_months = snapshot.loc[snapshot["dataset_split"] == "train", "month"]
+        test_months = snapshot.loc[snapshot["dataset_split"] == "test", "month"]
         conn.execute("begin")
         try:
             with conn.cursor() as cur:
@@ -189,18 +193,24 @@ class TestPublicationPath:
                     "predicted_demand, actual_demand) from stdin"
                 ) as copy:
                     copy.set_types(["text", "text", "text", "text", "date", "float8", "float8"])
-                    for row in snapshot.head(20).itertuples(index=False):
-                        copy.write_row(
-                            (
-                                batch_id,
-                                run_id,
-                                "hist_gradient_boosting",
-                                row.product_code,
-                                row.month,
-                                float(row.target_order_demand) * 0.6,
-                                float(row.target_order_demand),
+                    for row in snapshot[
+                        snapshot["dataset_split"].isin(["train", "test"])
+                    ].itertuples(index=False):
+                        for model_name, factor in (
+                            ("seasonal_naive", 0.0),
+                            ("hist_gradient_boosting", 0.6),
+                        ):
+                            copy.write_row(
+                                (
+                                    batch_id,
+                                    run_id,
+                                    model_name,
+                                    row.product_code,
+                                    row.month,
+                                    float(row.target_order_demand) * factor,
+                                    float(row.target_order_demand),
+                                )
                             )
-                        )
                 cur.execute(
                     "insert into publication_staging.artifacts "
                     "(batch_id, run_id, model_name, artifact_b64, artifact_sha256, feature_list) "
@@ -216,10 +226,10 @@ class TestPublicationPath:
                         "0" * 64,
                         False,
                         "loss-snapshot",
-                        snapshot["month"].min(),
-                        snapshot["month"].max(),
-                        snapshot["month"].min(),
-                        snapshot["month"].max(),
+                        train_months.min(),
+                        train_months.max(),
+                        test_months.min(),
+                        test_months.max(),
                         "{}",
                         "0" * 64,
                         train.GENERATOR_VERSION,

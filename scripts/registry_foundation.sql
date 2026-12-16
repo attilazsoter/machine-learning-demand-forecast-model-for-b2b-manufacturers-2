@@ -555,9 +555,19 @@ revoke select on forecast_output.model_registry from role_deploy, role_monitor, 
 
 -- schema USAGE is not granted to PUBLIC by default on user-created schemas (PG 17):
 -- the roles need it to reach the dbt-created tables (dbt re-applies TABLE grants on
--- every build, but schema USAGE persists here because dbt never drops schemas)
+-- every build, but schema USAGE persists here because dbt never drops schemas).
+-- Step 8.3: the foundation now runs BEFORE the first dbt build (the 8.3 staging
+-- layer reads v_model_registry_metadata, created above), so the dbt-owned
+-- reporting schemas are created here when absent; dbt's +grants config applies
+-- the per-table SELECT grants on every build either way.
+create schema if not exists intermediate;
+create schema if not exists marts;
 grant usage on schema intermediate to role_training;
-grant usage on schema marts to role_training, role_monitor, role_reporting, role_deploy;
+-- registry_owner: USAGE only, for the 8.3 trusted-metric validation's
+-- model-specific SELECT on the feature snapshot (granted per build by that
+-- model's +grants config); no other marts relation is readable by the owner
+-- beyond its own forecast_output objects
+grant usage on schema marts to role_training, role_monitor, role_reporting, role_deploy, registry_owner;
 
 grant insert on forecast_output.forecast_runs, forecast_output.forecast_lines
     to role_training;
@@ -666,6 +676,16 @@ declare
     v_metrics       jsonb;
     v_registry_id   bigint;
     v_run_row       record;
+    -- 8.3 trusted metric validation
+    v_lo            date;
+    v_hi            date;
+    v_sum           numeric;
+    v_declared      numeric;
+    v_computed      numeric;
+    v_declared_fva  numeric;
+    v_naive_declared numeric;
+    v_wmape_stored  numeric;
+    v_fva_stored    numeric;
 begin
     -- serialize publications and race-proof the seal
     perform pg_advisory_xact_lock(hashtext('forecast_output.model_registry'));
@@ -715,15 +735,190 @@ begin
         end if;
     end loop;
 
-    -- forecast_runs: one row per declared model
+    -- -----------------------------------------------------------------------
+    -- 8.3 remediation: TRUSTED EVALUATION-METRIC VALIDATION.
+    -- The declared metrics arrive from the training pipeline, which is OUTSIDE
+    -- this trust boundary; the database independently verifies them against the
+    -- staged prediction lines and the trusted feature snapshot BEFORE anything
+    -- permanent is written, then stores the AUTHORITATIVE database-computed
+    -- values instead of the caller-declared ones.
+    -- TOCTOU: the staged batch is pinned by the share-row-exclusive lock taken
+    -- at the top of this function (no concurrent staging modification can
+    -- interleave); the trusted snapshot is read EXACTLY ONCE into a
+    -- transaction-local temp table, so validation and computation cannot be
+    -- split across different snapshot versions. A snapshot that changed since
+    -- training simply fails the actuals comparison (fail-closed).
+    create temp table _trusted_snapshot on commit drop as
+        select product_code, month, target_order_demand, dataset_split
+        from marts.fct_feature_snapshot_monthly
+        where dataset_split in ('train', 'test');
+    create temp table _staged_lines on commit drop as
+        select model_name, product_code, target_month, predicted_demand, actual_demand
+        from publication_staging.lines where batch_id = p_batch_id;
+    create temp table _eval_validation on commit drop as
+        with staged_models as (
+            select distinct model_name from _staged_lines
+        )
+        select
+            m.model_name,
+            t.product_code,
+            t.month,
+            t.dataset_split,
+            t.target_order_demand as trusted_actual,
+            (s.product_code is not null) as submitted,
+            s.actual_demand as staged_actual,
+            s.predicted_demand
+        from staged_models m
+        cross join _trusted_snapshot t
+        left join _staged_lines s
+            on s.model_name = m.model_name
+           and s.product_code = t.product_code
+           and s.target_month = t.month;
+
+    -- (a) the declared windows must match the trusted snapshot's splits, in
+    -- month space: the snapshot's months are month STARTS while the declared
+    -- period ends are the month's END date (the registry's daterange convention)
+    select min(month), max(month) into v_lo, v_hi
+        from _eval_validation where dataset_split = 'train';
+    if v_lo <> p_train_start or date_trunc('month', v_hi) <> date_trunc('month', p_train_end) then
+        raise exception 'declared train window %..% does not match the trusted snapshot split %..%',
+                        p_train_start, p_train_end, v_lo, v_hi;
+    end if;
+    select min(month), max(month) into v_lo, v_hi
+        from _eval_validation where dataset_split = 'test';
+    if v_lo <> p_test_start or date_trunc('month', v_hi) <> date_trunc('month', p_test_end) then
+        raise exception 'declared test window %..% does not match the trusted snapshot split %..%',
+                        p_test_start, p_test_end, v_lo, v_hi;
+    end if;
+    if exists (
+        select 1 from _eval_validation
+        where month < p_train_start or month > p_test_end
+    ) then
+        raise exception 'staged predictions reach outside the declared evaluation windows';
+    end if;
+
+    -- (b) exact evaluation population: missing keys, unexpected keys,
+    -- duplicate keys - per model, against the trusted snapshot's panel
+    if exists (
+        select 1 from _eval_validation where not submitted
+    ) then
+        raise exception 'evaluation population mismatch: model % is missing trusted snapshot key % @ %',
+            (select model_name from _eval_validation where not submitted limit 1),
+            (select product_code from _eval_validation where not submitted limit 1),
+            (select month from _eval_validation where not submitted limit 1);
+    end if;
+    if exists (
+        select 1 from _staged_lines l
+        where not exists (
+            select 1 from _trusted_snapshot t
+            where t.product_code = l.product_code and t.month = l.target_month
+              and t.dataset_split in ('train', 'test'))
+    ) then
+        raise exception 'staged predictions contain keys outside the trusted snapshot evaluation panel';
+    end if;
+    if exists (
+        select 1 from _staged_lines
+        group by model_name, product_code, target_month
+        having count(*) > 1
+    ) then
+        raise exception 'staged predictions contain duplicate (model, product, month) keys';
+    end if;
+
+    -- (c) staged actual_demand must equal the TRUSTED snapshot's demand
+    if exists (select 1 from _eval_validation where trusted_actual is null) then
+        raise exception 'trusted snapshot contains a NULL target value';
+    end if;
+    if exists (
+        select 1 from _eval_validation
+        where submitted and staged_actual is distinct from trusted_actual
+    ) then
+        raise exception 'staged actual_demand diverges from the trusted feature snapshot (model %, key % @ %)',
+            (select model_name from _eval_validation
+             where submitted and staged_actual is distinct from trusted_actual limit 1),
+            (select product_code from _eval_validation
+             where submitted and staged_actual is distinct from trusted_actual limit 1),
+            (select month from _eval_validation
+             where submitted and staged_actual is distinct from trusted_actual limit 1);
+    end if;
+
+    -- (d) degenerate evaluation population: the metric is undefined when the
+    -- test window sums to zero actual demand
+    select coalesce(sum(trusted_actual), 0) into v_sum
+        from _eval_validation where dataset_split = 'test';
+    if v_sum = 0 then
+        raise exception 'evaluation population is degenerate: test window sums to zero actual demand';
+    end if;
+
+    -- (e) declared naive baseline metric: present, finite, non-negative
+    v_naive_declared := (p_model_metrics -> 'seasonal_naive' ->> 'wmape_test')::numeric;
+    if v_naive_declared is null or v_naive_declared = 'NaN'::numeric
+       or abs(v_naive_declared) = 'Infinity'::numeric or v_naive_declared < 0 then
+        raise exception 'declared seasonal_naive wmape_test is missing, NULL, non-finite or negative';
+    end if;
+
+    -- (f) per declared model: the declared wmape must match the database's
+    -- recomputation from the staged predictions against TRUSTED actuals
+    -- (tolerance 0.01, matching the established test precision), and the
+    -- declared fva must equal declared_naive_wmape - declared_model_wmape
     for v_model, v_metrics in
         select key, value from jsonb_each(p_model_metrics)
+    loop
+        if v_metrics ->> 'wmape_test' is null then
+            raise exception 'declared wmape_test missing for model %', v_model;
+        end if;
+        v_declared := (v_metrics ->> 'wmape_test')::numeric;
+        if v_declared is null or v_declared = 'NaN'::numeric
+           or abs(v_declared) = 'Infinity'::numeric or v_declared < 0 then
+            raise exception 'declared wmape_test for model % is NULL, non-finite or negative', v_model;
+        end if;
+        select 100.0 * sum(abs(e.predicted_demand - e.trusted_actual)) / sum(e.trusted_actual)
+          into v_computed
+        from _eval_validation e
+        where e.model_name = v_model and e.dataset_split = 'test';
+        if v_computed is null or v_computed = 'NaN'::numeric
+           or abs(v_computed) = 'Infinity'::numeric then
+            raise exception 'evaluation metric undefined for model % (empty test window or NULL predictions)',
+                            v_model;
+        end if;
+        if abs(v_computed - v_declared) > 0.01 then
+            raise exception 'declared wmape_test % does not match the database-computed % for model % (tolerance 0.01)',
+                            v_declared, v_computed, v_model;
+        end if;
+        if v_metrics ->> 'fva' is not null then
+            v_declared_fva := (v_metrics ->> 'fva')::numeric;
+            if abs(v_declared_fva - (v_naive_declared - v_declared)) > 0.01 then
+                raise exception 'declared fva % is inconsistent with the declared metrics for model % (expected %)',
+                                v_declared_fva, v_model, v_naive_declared - v_declared;
+            end if;
+        end if;
+    end loop;
+
+    -- AUTHORITATIVE database-computed metrics: stored instead of the
+    -- caller-declared values, for every staged model (the naive baseline
+    -- validated exactly as rigorously as the candidates)
+    create temp table _computed_metrics on commit drop as
+    with per_model as (
+        select
+            e.model_name,
+            100.0 * sum(abs(e.predicted_demand - e.trusted_actual)) / sum(e.trusted_actual) as wmape_test
+        from _eval_validation e
+        where e.dataset_split = 'test'
+        group by e.model_name
+    )
+    select
+        model_name,
+        wmape_test,
+        (select wmape_test from per_model where model_name = 'seasonal_naive') - wmape_test as fva
+    from per_model;
+
+    -- forecast_runs: one row per staged model, with the authoritative metrics
+    for v_model, v_wmape_stored, v_fva_stored in
+        select model_name, wmape_test, fva from _computed_metrics
     loop
         insert into forecast_output.forecast_runs (
             run_id, model_name, wmape_test
         ) values (
-            p_run_id, v_model,
-            (v_metrics ->> 'wmape_test')::numeric
+            p_run_id, v_model, v_wmape_stored
         );
     end loop;
 
@@ -741,6 +936,11 @@ begin
     for v_model, v_metrics in
         select key, value from jsonb_each(p_model_metrics) where key <> 'seasonal_naive'
     loop
+        select wmape_test, fva into v_wmape_stored, v_fva_stored
+            from _computed_metrics where model_name = v_model;
+        if not found then
+            raise exception 'declared model % has no staged predictions', v_model;
+        end if;
         insert into forecast_output.model_registry (
             run_id, model_name, status, git_commit_sha, training_snapshot_id,
             train_period, test_period, hyperparameters, dependency_lock_sha,
@@ -752,8 +952,7 @@ begin
             daterange(p_test_start,  p_test_end  + 1, '[)'),
             p_hyperparameters, p_dependency_lock_sha,
             p_git_dirty, p_generator_version,
-            (v_metrics ->> 'wmape_test')::numeric,
-            (v_metrics ->> 'fva')::numeric
+            v_wmape_stored, v_fva_stored
         );
 
         insert into forecast_output.registry_audit (

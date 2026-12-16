@@ -49,6 +49,28 @@ models:
                 to: ref('dim_date')
                 field: date_day
 
+  - name: fct_production_forecast_monthly
+    description: >
+      AUTHORITATIVE production serving (8.3): predictions of exactly the
+      actively promoted model of the active run (both run_id AND model_name
+      from the registry). Empty when no model is active - no fallback to
+      candidates or the latest published run. Registry activation becomes
+      reporting-visible at the next coordinated rebuild
+      (dbt build --select int_active_model_run+), and Power BI-visible at the
+      next dataset refresh after that.
+    columns:
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: product_code
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_code
+
   - name: fct_channel_supply_monthly
     description: >
       Channel-inventory intelligence: opening channel stock, backlog and fulfilment per
@@ -102,10 +124,10 @@ models:
 
   - name: fct_forecast_monthly
     description: >
-      Model predictions per run x model x product x target month, for the
-      latest published run only (8.2c interim serving; see
-      int_latest_published_run - Step 8.3 replaces recency-based serving
-      with registry-gated serving of the active model).
+      COMPARATIVE reporting surface (8.3): model predictions per run x model x
+      product x target month for the ACTIVE run - naive baseline, the active
+      model and any as-yet-unpromoted sibling of that run, for accuracy/FVA
+      analysis. Authoritative production serving is fct_production_forecast_monthly.
     columns:
       - name: run_id
         tests: [not_null]
@@ -121,8 +143,8 @@ models:
 
   - name: fct_forecast_accuracy_monthly
     description: >
-      Forecast accuracy at product x month x model grain for the latest
-      published run only (8.2c interim serving), with per-row absolute, with per-row absolute
+      COMPARATIVE forecast accuracy at product x month x model grain for the
+      ACTIVE run (8.3), with per-row absolute, with per-row absolute
       percentage error where actual > 0 (aggregate accuracy uses WMAPE - see
       docs/metrics.md - because MAPE is unusable with zero-demand months).
     columns:

@@ -136,20 +136,23 @@ class TestTrainingPublication:
         )
         assert mismatches == 0
 
-    def test_mart_wmape_matches_published_metrics(self, warehouse):
-        # the invariant the misalignment bug broke: mart aggregate == reported metric
+    def test_published_wmape_matches_published_predictions(self, warehouse):
+        # the invariant the misalignment bug broke: the reported metric equals the
+        # metric recomputed from the published predictions. Step 8.3: the marts
+        # serve only the ACTIVE run (registry-gated), so the source-level form is
+        # the order-independent equivalent here; the mart-level form - the served
+        # active run's accuracy mart aggregate equals its published metric - is
+        # asserted by the deployment-lifecycle serving test.
         rows = (
             psycopg.connect(**warehouse["conninfo"])
             .execute(
                 """
             select runs.model_name, runs.wmape_test,
-                   100.0 * sum(acc.abs_error) / sum(acc.actual_demand) as mart_wmape
+                   100.0 * sum(abs(l.predicted_demand - l.actual_demand))
+                   / sum(l.actual_demand) as recomputed_wmape
             from forecast_output.forecast_runs runs
             join forecast_output.forecast_lines l
               on l.run_id = runs.run_id and l.model_name = runs.model_name
-            join marts.fct_forecast_accuracy_monthly acc
-              on acc.run_id = runs.run_id and acc.model_name = runs.model_name
-             and acc.product_code = l.product_code and acc.month = l.target_month
             where l.target_month between date '2016-01-01' and date '2016-06-01'
             group by 1, 2
             """
@@ -157,8 +160,8 @@ class TestTrainingPublication:
             .fetchall()
         )
         assert len(rows) == 3
-        for model_name, reported, mart in rows:
-            assert abs(float(mart) - float(reported)) < 0.01, model_name
+        for model_name, reported, recomputed in rows:
+            assert abs(float(recomputed) - float(reported)) < 0.01, model_name
 
 
 class TestChannelSupply:

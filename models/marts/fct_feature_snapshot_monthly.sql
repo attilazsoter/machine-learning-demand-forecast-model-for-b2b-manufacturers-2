@@ -1,3 +1,19 @@
+{{ config(
+    grants={
+        'select': [
+            'role_training',
+            'role_monitor',
+            'role_reporting',
+            'role_deploy',
+            'registry_owner',
+        ]
+    }
+) }}
+
+-- registry_owner receives model-specific SELECT on THIS table only (Step 8.3
+-- remediation: the publication function validates declared evaluation metrics
+-- against the trusted snapshot at this business grain). It grants no access to
+-- any other marts relation, the registry base tables, or the artifacts.
 select
     f.product_code,
     p.product_category,

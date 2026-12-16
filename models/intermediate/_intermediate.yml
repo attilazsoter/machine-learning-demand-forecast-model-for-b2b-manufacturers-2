@@ -69,26 +69,27 @@ models:
           demand two months back, zero-coalesced. Opening-of-month basis.
         tests: [not_null]
 
-  - name: int_latest_published_run
+  - name: int_active_model_run
     description: >
-      Interim latest-published-run selection (8.2c): the single run the serving
-      marts expose, chosen by trained_at DESC then run_id DESC. Materialized as
-      a TABLE so one coordinated rebuild freezes the selection for both
-      downstream chains; the run_id tie-break is deterministic but not
-      necessarily chronological (random suffix). Recency-based serving is an
-      interim mechanism, NOT deployment approval - Step 8.3 replaces it with
-      registry-gated serving of the active model.
+      The ACTIVE registry identity (run_id + model_name) - the single source of
+      truth for serving (8.3). Read through v_model_registry_metadata (least
+      privilege). Materialized as a TABLE so one coordinated rebuild freezes
+      the selection for both reporting chains and the production mart; at most
+      one row exists (database-enforced exactly-one-active). Zero rows means no
+      active model: serving is legitimately empty, with no fallback.
     columns:
       - name: run_id
-        tests: [not_null, unique]
-      - name: trained_at
+        tests: [not_null]
+      - name: model_name
         tests: [not_null]
 
   - name: int_forecast_lines
     description: >
       Typed view over the ML handoff table (run x model x product x month
-      predictions), filtered to the latest published run (8.2c); historical
-      runs remain untouched in forecast_output.
+      predictions), filtered to the ACTIVE run (8.3) - the comparative
+      reporting surface incl. the naive baseline and unpromoted siblings;
+      historical runs remain untouched in forecast_output. Authoritative
+      production serving is fct_production_forecast_monthly.
     columns:
       - name: run_id
         tests: [not_null]

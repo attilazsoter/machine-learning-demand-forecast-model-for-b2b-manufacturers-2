@@ -98,9 +98,12 @@ psql "$SUPABASE_CONNECTION_STRING" -f scripts/bootstrap_supabase.sql
 # 3. build the warehouse (all tests run as part of build)
 .venv/bin/dbt build --profiles-dir .
 
-# 4. train + publish forecasts, then refresh the serving marts
+# 4. train + publish, promote the candidate, then rebuild serving
 .venv/bin/python training/train.py
-.venv/bin/dbt build --profiles-dir . --select int_latest_published_run+
+# promotion is a deployment decision (registry-gated serving):
+#   forecast_output.promote_candidate(<registry_id>, ...) as role_deploy
+.venv/bin/dbt build --profiles-dir . --select int_active_model_run+
+# if the rebuild fails: re-run the same command (idempotent recovery)
 
 # 5. docs
 .venv/bin/dbt docs generate --profiles-dir . && .venv/bin/dbt docs serve --profiles-dir .
@@ -129,22 +132,33 @@ every cleaning rule it motivated lives in dbt.
 - The synthetic supply side encodes *a* plausible replenishment policy, not the
   manufacturer's real one — every number it produces is explainable from the flow
   equations in `docs/metrics.md`.
-- **Serving = the latest published run (interim, until Step 8.3):** since 8.2b every
-  training run is appended (never truncated). `int_latest_published_run` (8.2c,
-  materialized as a table) selects the run the serving marts expose — `trained_at`
-  DESC, then `run_id` DESC (deterministic, not necessarily chronological: run ids
-  end in a random suffix). After publishing a new run, run the coordinated rebuild
-  to make it visible:
-  `dbt build --select int_latest_published_run+` (the selector plus both downstream
-  chains: `fct_forecast_monthly` and `fct_forecast_accuracy_monthly`).
-  This is recency-based serving, **not deployment approval** — Step 8.3 replaces it
-  with registry-gated serving of the active model.
+- **Serving = the actively promoted model (Step 8.3, registry-gated):** `fct_production_forecast_monthly`
+  is the AUTHORITATIVE production surface — exactly the model the registry marks
+  `active`, selected by both `run_id` and `model_name` via `int_active_model_run`
+  (read through `v_model_registry_metadata`; the transformation layer has no
+  direct registry-table, artifact or promotion/rollback access). The two existing
+  marts (`fct_forecast_monthly`, `fct_forecast_accuracy_monthly`) are the
+  COMPARATIVE surface: every model of the active run — naive baseline and FVA
+  context, plus any as-yet-unpromoted sibling — for accuracy analysis; they never
+  present an unpromoted sibling as production.
+  **Three visibility layers:** (1) registry activation is authoritative at the
+  promotion/rollback commit; (2) database reporting changes at the next coordinated
+  rebuild `dbt build --select int_active_model_run+`; (3) Power BI changes at the
+  next dataset refresh after that. If a promotion succeeds and the rebuild fails,
+  reporting keeps its previous (possibly partially refreshed) state — recovery is
+  simply re-running the same idempotent command; registry and historical data are
+  never touched by a rebuild. **No active model means empty serving — no fallback**
+  to candidates or the latest published run.
   **Concurrency limitations (documented, no orchestration added):** within one
-  coordinated rebuild both chains consume the same frozen selection; concurrent
-  independent rebuilds can interleave and briefly expose mixed states across the
-  two marts; because the marts are tables, an external reader may see one mart
-  refreshed and the other stale for the duration of a rebuild. Publication without
-  a rebuild leaves the served results unchanged by design.
+  coordinated rebuild all surfaces consume the same frozen selection; concurrent
+  independent rebuilds can interleave and briefly expose mixed states; an external
+  reader may see per-mart staleness for the duration of a rebuild.
+  **Power BI cutover:** the new production mart is the authoritative source for
+  production forecast visuals; existing visuals/datasets are not redirected
+  automatically — re-pointing and refresh verification are a later-stage task.
+  **Stage II migration note:** removing the 8.2c `int_latest_published_run` model
+  file does not drop its previously materialized relation in an existing
+  environment — dropping that obsolete relation is a Stage II migration item.
 
 ## Model registry & provenance
 

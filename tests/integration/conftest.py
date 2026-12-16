@@ -375,6 +375,39 @@ def fixture_files(tmp_path_factory) -> dict:
     }
 
 
+def _clean_tree_provenance(snapshot, tmp_dir):
+    """Build deployment-eligible provenance (git_dirty=False) from a local,
+    credential-free Git snapshot of the ACTUALLY-EXECUTED code and lockfile."""
+    import shutil
+
+    from demand_forecast import train as _train
+
+    repo_root = Path(__file__).resolve().parents[2]
+    repo = tmp_dir / "clean-snapshot-repo"
+    (repo / "src/demand_forecast").mkdir(parents=True)
+    for rel in (
+        "src/demand_forecast/__init__.py",
+        "src/demand_forecast/train.py",
+        "src/demand_forecast/evaluate.py",
+        "src/demand_forecast/data_io.py",
+        "src/demand_forecast/admission.py",
+        "uv.lock",
+    ):
+        shutil.copyfile(repo_root / rel, repo / rel)
+
+    def git(args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    git(["init", "-q"])
+    git(["config", "user.email", "fixture@example.invalid"])
+    git(["config", "user.name", "fixture"])
+    git(["add", "-A"])
+    git(["commit", "-qm", "clean-tree fixture snapshot"])
+    return _train.capture_provenance(snapshot, repo_root=repo)
+
+
 def _provision_warehouse(info: dict, fixture_files: dict, tmp_path_factory) -> tuple[dict, Path]:
     """Provision a complete warehouse inside an ALREADY-CREATED database:
     bootstrap -> load fixtures -> dbt build (warehouse) -> registry foundation ->
@@ -391,11 +424,14 @@ def _provision_warehouse(info: dict, fixture_files: dict, tmp_path_factory) -> t
     data_io.copy_frame(conn, supply, "raw_supply", "demand_attributes")
 
     profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt"), info)
-    first_build = _run_dbt(profiles_dir)
 
-    # the foundation grants SELECT on marts.* tables, which only exist after the
-    # first dbt build - so it runs here, not before
+    # Step 8.3: the foundation runs BEFORE the first dbt build - the 8.3 staging
+    # layer reads v_model_registry_metadata (foundation-created), and the
+    # foundation now creates the reporting schemas itself. Table-level SELECT
+    # grants come from dbt's +grants config on every build.
     _run_foundation(conn)
+
+    first_build = _run_dbt(profiles_dir)
 
     snapshot = train.load_snapshot(conn)
     runs, lines = train.run_training(snapshot)
@@ -448,9 +484,23 @@ def serving_warehouse(conninfo, fixture_files, tmp_path_factory):
     result, profiles_dir = _provision_warehouse(serving_info, fixture_files, tmp_path_factory)
     result["profiles_dir"] = profiles_dir
 
-    def rebuild(selector: str = "int_latest_published_run+") -> str:
-        """Coordinated rebuild: the selector covers the run selection and BOTH
-        downstream reporting chains, in dbt's dependency order."""
+    from demand_forecast import train as _train
+
+    conn = psycopg.connect(**result["conninfo"])
+    snapshot = _train.load_snapshot(conn)
+    conn.close()
+    # deployment-eligible provenance: the canonical working tree is dirty during
+    # development and the promotion gate refuses dirty-tree candidates, so the
+    # serving tests promote runs published under a local, credential-free Git
+    # snapshot of the executed code
+    result["clean_provenance"] = _clean_tree_provenance(
+        snapshot, tmp_path_factory.mktemp("clean-repo")
+    )
+
+    def rebuild(selector: str = "int_active_model_run+") -> str:
+        """Coordinated rebuild: the selector covers the active-identity
+        selection, both comparative reporting chains and the production mart,
+        in dbt's dependency order."""
         return _run_dbt(profiles_dir, select=selector)
 
     result["rebuild"] = rebuild
@@ -459,6 +509,57 @@ def serving_warehouse(conninfo, fixture_files, tmp_path_factory):
     cleanup = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
     with cleanup.cursor() as cur:
         cur.execute(f'drop database if exists "{serving_dbname}" with (force)')
+    cleanup.close()
+
+
+@pytest.fixture(scope="session")
+def unpromoted_warehouse(conninfo, fixture_files, tmp_path_factory):
+    """A THIRD disposable database in the post-provisioning state: one published
+    (never registered) harness run, an EMPTY registry, and a completed mart
+    build. This is the permanent no-active-model state the serving tests for
+    "publication is not deployment" need - order-independent, because no test
+    ever promotes anything here."""
+    admin = psycopg.connect(
+        **{
+            **{k: v for k, v in conninfo.items() if k != "dbname"},
+            "dbname": "postgres",
+            "autocommit": True,
+        }
+    )
+    dbname = f"df_it_{uuid.uuid4().hex[:8]}"
+    with admin.cursor() as cur:
+        cur.execute(f'create database "{dbname}"')
+    admin.close()
+
+    info = {**conninfo, "dbname": dbname}
+    result, profiles_dir = _provision_warehouse(info, fixture_files, tmp_path_factory)
+    result["profiles_dir"] = profiles_dir
+
+    from demand_forecast import train as _train
+
+    conn = psycopg.connect(**result["conninfo"])
+    snapshot = _train.load_snapshot(conn)
+    conn.close()
+    result["clean_provenance"] = _clean_tree_provenance(
+        snapshot, tmp_path_factory.mktemp("clean-repo")
+    )
+
+    def rebuild(selector: str = "int_active_model_run+") -> str:
+        return _run_dbt(profiles_dir, select=selector)
+
+    result["rebuild"] = rebuild
+
+    yield result
+
+    cleanup = psycopg.connect(
+        **{
+            **{k: v for k, v in conninfo.items() if k != "dbname"},
+            "dbname": "postgres",
+            "autocommit": True,
+        }
+    )
+    with cleanup.cursor() as cur:
+        cur.execute(f'drop database if exists "{dbname}" with (force)')
     cleanup.close()
 
 
@@ -486,6 +587,7 @@ def empty_warehouse(conninfo, fixture_files, tmp_path_factory):
     data_io.copy_frame(conn, kaggle, "raw_kaggle", "order_history")
     data_io.copy_frame(conn, supply, "raw_supply", "demand_attributes")
     profiles_dir = _write_ci_profile(tmp_path_factory.mktemp("dbt-empty"), info)
+    _run_foundation(conn)
     first_build = _run_dbt(profiles_dir)
     conn.close()
     yield {
