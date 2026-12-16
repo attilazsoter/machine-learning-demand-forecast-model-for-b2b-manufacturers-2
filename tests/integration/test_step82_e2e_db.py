@@ -15,6 +15,7 @@ import pytest
 from test_serving_registry_gated_db import (
     _admin,
     _comparative_models,
+    _connect_role,
     _production_identity,
     _promote,
     _publish_run,
@@ -82,14 +83,17 @@ class TestConsolidatedEndToEnd:
             "ridge_log1p": "candidate",
             "hist_gradient_boosting": "candidate",
         }
-        # provenance recorded on the registry card
+        # provenance recorded on the registry card - the dirty flag matches the
+        # AMBIENT repository state (dirty during local development, clean in a
+        # CI checkout), so this assertion holds in both environments
+        ambient_dirty = bool(train._git_output(["status", "--porcelain"], train._REPO_ROOT))
         git_dirty, generator_version, dependency_lock_sha = admin.execute(
             "select git_dirty, generator_version, dependency_lock_sha "
             "from forecast_output.v_model_registry_metadata "
             "where run_id = %s and model_name = 'ridge_log1p'",
             (dirty_run,),
         ).fetchone()
-        assert git_dirty is True  # the development tree is dirty during Step 8.x
+        assert git_dirty is ambient_dirty
         assert generator_version == train.GENERATOR_VERSION
         assert (
             dependency_lock_sha
@@ -123,8 +127,21 @@ class TestConsolidatedEndToEnd:
         assert _active_identity(admin) == active_before
 
         # the dirty-tree candidate is DEPLOYMENT-INELIGIBLE: the promotion gate
-        # refuses it - verified against the real pipeline's own registration
-        dirty_gbm_id = _registry_id(serving, dirty_run, "hist_gradient_boosting")
+        # refuses it. The dirty state is DETERMINISTIC (a temporary snapshot
+        # repository with an uncommitted modification), independent of the
+        # ambient repository, so this refusal is verified in clean CI checkouts
+        # and dirty development trees alike
+        from provenance_fixtures import dirty_tree_provenance
+
+        conn = _connect_role(serving, "role_training")
+        snapshot = train.load_snapshot(conn)
+        conn.close()
+        dirty_handle = _publish_run(
+            serving,
+            provenance=dirty_tree_provenance(snapshot, tmp_path),
+            initiated_by="it-e2e-dirty",
+        )
+        dirty_gbm_id = _registry_id(serving, dirty_handle["run_id"], "hist_gradient_boosting")
         conn_deploy = psycopg.connect(
             **{
                 **serving["conninfo"],

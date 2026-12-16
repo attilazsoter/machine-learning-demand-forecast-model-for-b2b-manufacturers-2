@@ -58,6 +58,10 @@ jobs:
           tar -xzf gitleaks.tgz gitleaks && chmod +x gitleaks
           ./gitleaks detect --source . --redact
           ./gitleaks detect --no-git --source . --redact
+      - name: install uv (pinned release; required by the dependency audit)
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57
+        with:
+          enable-cache: false
       - name: dependency audit (pip-audit over the frozen runtime lock)
         run: |
           # audits the project's resolved RUNTIME dependencies (dev tools excluded,

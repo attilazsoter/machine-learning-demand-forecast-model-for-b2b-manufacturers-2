@@ -319,21 +319,36 @@ class TestPublicationPath:
 
 
 class TestProvenanceGates:
-    def test_dirty_tree_release_mode_refuses_before_any_database_write(self, warehouse, connect_as):
+    def test_dirty_tree_release_mode_refuses_before_any_database_write(
+        self, warehouse, connect_as, tmp_path
+    ):
         conn = connect_as("role_training")
         snapshot = train.load_snapshot(conn)
-        provenance = train.capture_provenance(snapshot)
-        # the development tree IS dirty during Step 8.2b - the release-eligible
-        # path must refuse before staging or publishing anything
+        # deterministic dirty state: a temporary snapshot repository with an
+        # uncommitted modification - independent of the ambient repository
+        from provenance_fixtures import dirty_tree_provenance
+
+        provenance = dirty_tree_provenance(snapshot, tmp_path)
+        # the release-eligible path must refuse before staging or publishing anything
         with pytest.raises(RuntimeError, match="dirty working tree"):
             train.require_clean_tree(provenance, allow_dirty=False)
 
-    def test_dirty_candidate_cannot_be_promoted(self, warehouse, connect_as):
+    def test_dirty_candidate_cannot_be_promoted(self, warehouse, connect_as, tmp_path):
         # an experimental (allow-dirty) run publishes as a candidate, but the
         # registry's promotion gate refuses it: dirty-tree runs can never become
-        # the active production model
+        # the active production model. The dirty state is deterministic
+        # (a temporary snapshot repository with an uncommitted modification),
+        # independent of the ambient repository's working tree.
+        from provenance_fixtures import dirty_tree_provenance
+
         conn = connect_as("role_training")
-        handle = _publish_one_run(warehouse, conn, allow_dirty=True)
+        snapshot = train.load_snapshot(conn)
+        handle = _publish_one_run(
+            warehouse,
+            conn,
+            allow_dirty=True,
+            provenance=dirty_tree_provenance(snapshot, tmp_path),
+        )
         assert handle["provenance"]["git_dirty"] is True
         admin = psycopg.connect(**warehouse["conninfo"])
         registry_id = admin.execute(

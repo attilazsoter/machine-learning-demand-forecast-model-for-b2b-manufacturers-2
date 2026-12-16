@@ -376,36 +376,11 @@ def fixture_files(tmp_path_factory) -> dict:
 
 
 def _clean_tree_provenance(snapshot, tmp_dir):
-    """Build deployment-eligible provenance (git_dirty=False) from a local,
-    credential-free Git snapshot of the ACTUALLY-EXECUTED code and lockfile."""
-    import shutil
+    """Deployment-eligible provenance (git_dirty=False) from a local,
+    credential-free Git snapshot of the executed code and lockfile."""
+    from provenance_fixtures import clean_tree_provenance
 
-    from demand_forecast import train as _train
-
-    repo_root = Path(__file__).resolve().parents[2]
-    repo = tmp_dir / "clean-snapshot-repo"
-    (repo / "src/demand_forecast").mkdir(parents=True)
-    for rel in (
-        "src/demand_forecast/__init__.py",
-        "src/demand_forecast/train.py",
-        "src/demand_forecast/evaluate.py",
-        "src/demand_forecast/data_io.py",
-        "src/demand_forecast/admission.py",
-        "uv.lock",
-    ):
-        shutil.copyfile(repo_root / rel, repo / rel)
-
-    def git(args):
-        return subprocess.run(
-            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
-        ).stdout.strip()
-
-    git(["init", "-q"])
-    git(["config", "user.email", "fixture@example.invalid"])
-    git(["config", "user.name", "fixture"])
-    git(["add", "-A"])
-    git(["commit", "-qm", "clean-tree fixture snapshot"])
-    return _train.capture_provenance(snapshot, repo_root=repo)
+    return clean_tree_provenance(snapshot, tmp_dir)
 
 
 def _provision_warehouse(info: dict, fixture_files: dict, tmp_path_factory) -> tuple[dict, Path]:
