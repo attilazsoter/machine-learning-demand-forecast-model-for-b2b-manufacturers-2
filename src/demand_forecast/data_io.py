@@ -61,9 +61,7 @@ def connect(role: str | None = None) -> psycopg.Connection:
     if role is None:
         missing = [v for v in _REQUIRED_VARS if not os.environ.get(v)]
         if missing:
-            raise KeyError(
-                f"missing Supabase connection variables: {missing} (see .env.example)"
-            )
+            raise KeyError(f"missing Supabase connection variables: {missing} (see .env.example)")
         user = os.environ["SUPABASE_USER"]
         password = os.environ["SUPABASE_PASSWORD"]
     else:

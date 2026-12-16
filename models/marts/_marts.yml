@@ -71,6 +71,46 @@ models:
                 to: ref('dim_product')
                 field: product_code
 
+  - name: rpt_model_monitoring
+    description: >
+      HISTORICAL evaluation-window performance of the actively served model with
+      a SIMULATED degradation signal: cumulative served WMAPE (percent,
+      volume-weighted, test window) compared with the model's training-time
+      WMAPE at a documented 1.25x threshold. The dataset's history ends at the
+      forecast horizon - no new realized actuals arrive after publication - so
+      this is NOT live post-publication production monitoring. The degradation
+      flag is a retraining hint for human evaluation, never an automated
+      trigger.
+    columns:
+      - name: month
+        tests: [not_null]
+      - name: served_wmape_to_date
+        tests: [not_null]
+      - name: training_wmape
+        tests: [not_null]
+      - name: promoted_at
+        tests: [not_null]
+
+  - name: rpt_registry_state
+    description: >
+      The model registry's reporting cards: the lifecycle state of every
+      registered model (status, provenance, declared-authoritative metrics).
+      Reads only the sanctioned metadata view - no artifact bytes, no
+      credentials, no base-table access.
+    columns:
+      - name: registry_id
+        tests: [not_null, unique]
+      - name: run_id
+        tests: [not_null]
+      - name: model_name
+        tests: [not_null]
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['candidate', 'active', 'retired', 'rejected']
+
   - name: fct_channel_supply_monthly
     description: >
       Channel-inventory intelligence: opening channel stock, backlog and fulfilment per

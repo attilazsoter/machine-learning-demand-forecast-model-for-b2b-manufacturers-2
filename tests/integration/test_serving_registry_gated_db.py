@@ -236,6 +236,62 @@ class TestNoActiveModel:
         assert _served_run_ids(serving, "fct_forecast_monthly") == set()
         assert _served_run_ids(serving, "fct_forecast_accuracy_monthly") == set()
 
+    def test_monitoring_surfaces_empty_without_active_model(self, unpromoted_warehouse):
+        serving = unpromoted_warehouse
+        assert _production_identity(serving) == set()
+        admin = _admin(serving)
+        assert admin.execute("select count(*) from marts.rpt_model_monitoring").fetchone()[0] == 0
+        assert (
+            admin.execute(
+                "select count(*) from marts.rpt_registry_state where status = 'active'"
+            ).fetchone()[0]
+            == 0
+        )
+        admin.close()
+
+    def test_degradation_flag_threshold_boundary(self, boundary_warehouse):
+        # the degradation flag in BOTH directions at the EXACT documented
+        # boundary (cumulative served WMAPE > training WMAPE x 1.25), using the
+        # owner-side registry metric adjustment on an otherwise untouched,
+        # immutable published run - the monitoring surface reads the registry's
+        # authoritative stored metric, so this exercises the flag's own logic
+        serving = boundary_warehouse
+        handle = _publish_run(serving, provenance=serving["clean_provenance"])
+        _promote(serving, _registry_id(serving, handle["run_id"], "hist_gradient_boosting"))
+        serving["rebuild"]()
+        admin = _admin(serving)
+        served = float(
+            admin.execute(
+                "select served_wmape_to_date from marts.rpt_model_monitoring limit 1"
+            ).fetchone()[0]
+        )
+        registry_id = _registry_id(serving, handle["run_id"], "hist_gradient_boosting")
+
+        # at the exact boundary (served == training x 1.25): strictly-greater
+        # comparison -> NOT degraded
+        boundary = served / 1.25
+        admin.execute(
+            "update forecast_output.model_registry set wmape_test = %s where registry_id = %s",
+            (boundary, registry_id),
+        )
+        serving["rebuild"]()
+        flag = admin.execute(
+            "select degradation_flag from marts.rpt_model_monitoring limit 1"
+        ).fetchone()[0]
+        assert flag is False
+
+        # a hair beyond the boundary: degraded
+        admin.execute(
+            "update forecast_output.model_registry set wmape_test = %s where registry_id = %s",
+            (boundary * 0.999, registry_id),
+        )
+        serving["rebuild"]()
+        flag = admin.execute(
+            "select degradation_flag from marts.rpt_model_monitoring limit 1"
+        ).fetchone()[0]
+        assert flag is True
+        admin.close()
+
     def test_reporting_role_denials(self, unpromoted_warehouse):
         serving = unpromoted_warehouse
         conn = _connect_role(serving, "role_reporting")
@@ -377,6 +433,49 @@ class TestDeploymentLifecycle:
         assert _production_identity(serving) == {(run_id, "hist_gradient_boosting")}
         assert _active_identity(serving) == (run_id, "hist_gradient_boosting")
         _assert_production_matches(serving, run_id, "hist_gradient_boosting")
+
+        # phase 5: the monitoring and registry-state surfaces reflect the
+        # controlled retraining lifecycle end to end (Step 8.4); the coordinated
+        # rebuild includes the registry-state mart (it hangs off the registry
+        # metadata staging, not off the active-identity selector)
+        serving["rebuild"]("int_active_model_run+ rpt_registry_state")
+        admin = _admin(serving)
+        monitoring = admin.execute(
+            "select month, served_wmape_to_date, training_wmape, degradation_flag "
+            "from marts.rpt_model_monitoring order by month"
+        ).fetchall()
+        assert len(monitoring) > 0
+        # the served WMAPE-to-date equals the active model's accuracy-mart
+        # aggregate over ALL its served months (train + test)...
+        expected_served = admin.execute(
+            "select 100.0 * sum(abs_error) / sum(actual_demand) "
+            "from marts.fct_forecast_accuracy_monthly "
+            "where run_id = %s and model_name = 'hist_gradient_boosting'",
+            (run_id,),
+        ).fetchone()[0]
+        # ...and the training WMAPE equals the registry's authoritative stored
+        # test-window metric
+        expected_training = admin.execute(
+            "select wmape_test from forecast_output.model_registry "
+            "where run_id = %s and model_name = 'hist_gradient_boosting'",
+            (run_id,),
+        ).fetchone()[0]
+        for month, served, training, flag in monitoring:
+            assert abs(float(served) - float(expected_served)) < 0.01, month
+            assert abs(float(training) - float(expected_training)) < 0.01, month
+            # the degradation flag matches its documented definition
+            assert flag is (float(expected_served) > float(expected_training) * 1.25), month
+        registry_state = dict(
+            admin.execute(
+                "select model_name, status from marts.rpt_registry_state where run_id = %s",
+                (run_id,),
+            ).fetchall()
+        )
+        assert registry_state == {
+            "hist_gradient_boosting": "active",
+            "ridge_log1p": "retired",
+        }
+        admin.close()
 
 
 class TestEmptyPublicationState:

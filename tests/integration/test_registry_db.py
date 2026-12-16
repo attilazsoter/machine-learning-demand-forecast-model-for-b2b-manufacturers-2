@@ -111,7 +111,7 @@ def _stage_batch(conn_training, run_id, naive_wmape, gbm_wmape, extra_models=Non
             **{
                 name: {
                     "wmape_test": float(wmape),
-                    "fva": float(naive_wmape) - float(wmape),
+                    "fva": float(wmape) - float(naive_wmape),
                 }
                 for name, wmape in staged_models
                 if name != "seasonal_naive"
@@ -1483,8 +1483,8 @@ class TestSealing:
                     "fixture-snapshot-id",
                     (
                         '{"seasonal_naive": {"wmape_test": 0.0}, '
-                        '"ridge_log1p": {"wmape_test": 40.0, "fva": -40.0}, '
-                        '"hist_gradient_boosting": {"wmape_test": 40.0, "fva": -40.0}}'
+                        '"ridge_log1p": {"wmape_test": 40.0, "fva": 40.0}, '
+                        '"hist_gradient_boosting": {"wmape_test": 40.0, "fva": 40.0}}'
                     ),
                 ),
             )
@@ -1504,8 +1504,8 @@ class TestSealing:
                 "fixture-snapshot-id",
                 (
                     '{"seasonal_naive": {"wmape_test": 0.0}, '
-                        '"ridge_log1p": {"wmape_test": 40.0, "fva": -40.0}, '
-                        '"hist_gradient_boosting": {"wmape_test": 40.0, "fva": -40.0}}'
+                    '"ridge_log1p": {"wmape_test": 40.0, "fva": 40.0}, '
+                    '"hist_gradient_boosting": {"wmape_test": 40.0, "fva": 40.0}}'
                 ),
             ),
         )

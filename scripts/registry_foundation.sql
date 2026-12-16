@@ -886,9 +886,9 @@ begin
         end if;
         if v_metrics ->> 'fva' is not null then
             v_declared_fva := (v_metrics ->> 'fva')::numeric;
-            if abs(v_declared_fva - (v_naive_declared - v_declared)) > 0.01 then
+            if abs(v_declared_fva - (v_declared - v_naive_declared)) > 0.01 then
                 raise exception 'declared fva % is inconsistent with the declared metrics for model % (expected %)',
-                                v_declared_fva, v_model, v_naive_declared - v_declared;
+                                v_declared_fva, v_model, v_declared - v_naive_declared;
             end if;
         end if;
     end loop;
@@ -908,7 +908,7 @@ begin
     select
         model_name,
         wmape_test,
-        (select wmape_test from per_model where model_name = 'seasonal_naive') - wmape_test as fva
+        wmape_test - (select wmape_test from per_model where model_name = 'seasonal_naive') as fva
     from per_model;
 
     -- forecast_runs: one row per staged model, with the authoritative metrics

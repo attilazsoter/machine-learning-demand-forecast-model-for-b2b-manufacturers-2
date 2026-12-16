@@ -40,9 +40,7 @@ def measured_usage(conn) -> dict:
     owner privileges."""
     import psycopg
 
-    database_bytes = conn.execute(
-        "select pg_database_size(current_database())"
-    ).fetchone()[0]
+    database_bytes = conn.execute("select pg_database_size(current_database())").fetchone()[0]
     try:
         rows = conn.execute(
             """

@@ -12,5 +12,6 @@ select
     generator_version,
     wmape_test,
     fva,
+    legacy,
     registered_at
 from {{ source('ml', 'v_model_registry_metadata') }}

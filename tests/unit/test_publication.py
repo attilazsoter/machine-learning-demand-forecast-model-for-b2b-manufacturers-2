@@ -201,8 +201,8 @@ class TestRunBookkeeping:
         )
         metrics = train.build_model_metrics(runs)
         assert metrics["seasonal_naive"] == {"wmape_test": 100.0, "fva": 0.0}
-        assert metrics["ridge_log1p"] == {"wmape_test": 60.0, "fva": 40.0}
-        assert metrics["hist_gradient_boosting"] == {"wmape_test": 50.0, "fva": 50.0}
+        assert metrics["ridge_log1p"] == {"wmape_test": 60.0, "fva": -40.0}
+        assert metrics["hist_gradient_boosting"] == {"wmape_test": 50.0, "fva": -50.0}
 
 
 # --- storage measurement fail-closed semantics ---------------------------------

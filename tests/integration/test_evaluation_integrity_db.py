@@ -361,7 +361,7 @@ class TestFvaAndInvalidMetrics:
                 "hist_gradient_boosting": {
                     "wmape_test": round(computed["hist_gradient_boosting"], 4),
                     "fva": round(
-                        computed["seasonal_naive"] - computed["hist_gradient_boosting"], 4
+                        computed["hist_gradient_boosting"] - computed["seasonal_naive"], 4
                     ),
                 },
             }
@@ -416,7 +416,7 @@ class TestToleranceAndAuthoritativeStorage:
         conn = _connect_role(serving, "role_training")
         snapshot = train.load_snapshot(conn)
         conn.close()
-        scored, is_train, predictions, models = train.fit_models(snapshot)
+        scored, is_train, predictions, _models = train.fit_models(snapshot)
         computed = _recomputed_wmape(scored, is_train, predictions)
 
         # within the documented 0.01 tolerance: the publication SUCCEEDS and the
@@ -439,7 +439,7 @@ class TestToleranceAndAuthoritativeStorage:
         assert (
             abs(
                 float(registry_fva)
-                - (computed["seasonal_naive"] - computed["hist_gradient_boosting"])
+                - (computed["hist_gradient_boosting"] - computed["seasonal_naive"])
             )
             < 1e-6
         )

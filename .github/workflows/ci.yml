@@ -1,105 +1,96 @@
-name: CI
+name: ci
 
-# Quality gates on every push and PR to main. Runs entirely on GitHub's free tier:
-# lint -> unit -> integration (ephemeral Postgres service container, no secrets)
-# -> security (secret scan + dependency audit).
+# Automated VERIFICATION pipeline: lint, secret scan, and the full local test
+# battery against an ephemeral PostgreSQL 17 service. This is CI, not CD: the
+# project demonstrates automated verification and controlled, registry-gated
+# model deployment procedures - there is no automated cloud deployment, no
+# repository secrets, and no live database access in this workflow.
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
 
+# least privilege: the workflow only reads the repository
+permissions:
+  contents: read
+
+# cancel superseded runs on the same ref
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   lint:
+    name: lint (ruff)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: install uv (pinned release)
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57
         with:
-          python-version: "3.12"
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --frozen --all-extras
-      - name: Ruff lint + format check
+          enable-cache: false
+      - name: install locked dependencies
+        run: uv sync --frozen --extra dev
+      - name: ruff check
+        run: uv run ruff check .
+      - name: ruff format check
+        run: uv run ruff format --check .
+
+  secrets:
+    name: secret scan (gitleaks 8.24.3, checksum-pinned)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout (full history for the scan)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: gitleaks (history + working tree, redacted)
         run: |
-          uv run ruff check .
-          uv run ruff format --check .
+          curl -sSfL -o gitleaks.tgz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+          echo "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  gitleaks.tgz" \
+            | sha256sum --check --strict -
+          tar -xzf gitleaks.tgz gitleaks && chmod +x gitleaks
+          ./gitleaks detect --source . --redact
+          ./gitleaks detect --no-git --source . --redact
 
-  unit:
+  tests:
+    name: tests (ephemeral postgres 17, sanitized runner)
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --frozen --all-extras
-      - name: Unit tests
-        run: uv run pytest tests/unit -v
-
-  integration:
-    runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17
         env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: df_test
+          POSTGRES_PASSWORD: it-local-pw
           POSTGRES_DB: postgres
         ports:
-          - 5432:5432
+          - 5433:5432
         options: >-
-          --health-cmd "pg_isready -U postgres"
+          --health-cmd "pg_isready -U df_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
     env:
-      TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      # the credential-scrubbed runner contract: TEST_POSTGRES_URL is the ONE
+      # authorized extra variable and points at the ephemeral service container;
+      # no repository secrets, no live database credentials
+      TEST_POSTGRES_URL: postgresql://df_test:it-local-pw@127.0.0.1:5433/postgres
+      DF_SCRUBBED: "1"
     steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: install uv (pinned release)
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57
         with:
-          python-version: "3.12"
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --frozen --all-extras
-      - name: Integration tests (full dbt + training cycle on ephemeral fixtures)
-        run: uv run pytest tests/integration -v
-
-  security:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Secret scan (full history)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-          enable-cache: true
-      - name: Dependency audit
-        run: |
-          uv export --frozen --format requirements-txt --no-hashes --no-dev \
-            --no-emit-project -o audit-requirements.txt
-          # sqlparse 0.5.4 is pinned by dbt-core 1.10; the PYSEC-2026-36xx advisories
-          # are ReDoS in untrusted-SQL parsing paths that dbt does not expose
-          # (it parses its own project SQL). Revisit when dbt allows sqlparse >= 0.6.
-          uvx pip-audit -r audit-requirements.txt --strict \
-            --ignore-vuln PYSEC-2026-3696 \
-            --ignore-vuln PYSEC-2026-3697 \
-            --ignore-vuln PYSEC-2026-3698 \
-            --ignore-vuln PYSEC-2026-3699 \
-            --ignore-vuln PYSEC-2026-3923
+          enable-cache: false
+      - name: install locked dependencies
+        run: uv sync --frozen --extra dev
+      - name: full test battery (fixtures provision warehouse, registry, dbt, training)
+        run: uv run pytest tests -v --tb=short

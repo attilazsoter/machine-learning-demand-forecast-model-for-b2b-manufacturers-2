@@ -224,11 +224,13 @@ def artifact_envelope(run_id: str, model_name: str, model, feature_list: list[st
 
 def build_model_metrics(runs: pd.DataFrame) -> dict:
     """Per-model publication metrics: test-window WMAPE and FVA (forecast value
-    added) versus the seasonal-naive reference."""
+    added) versus the seasonal-naive reference. FVA = WMAPE(model) -
+    WMAPE(naive) per docs/metrics.md: NEGATIVE means the model outperforms the
+    reference."""
     wmape_by_model = dict(zip(runs["model_name"], runs["wmape_test"]))
     naive = wmape_by_model["seasonal_naive"]
     return {
-        name: {"wmape_test": float(w), "fva": float(naive - w)}
+        name: {"wmape_test": float(w), "fva": float(w) - float(naive)}
         for name, w in wmape_by_model.items()
     }
 
@@ -388,9 +390,7 @@ def publish_training_results(
     buf = io.StringIO()
     staged.to_csv(buf, index=False, header=False, lineterminator="\n")
     lines_payload = buf.getvalue().encode("utf-8")
-    artifact_bytes_total = sum(
-        len(base64.b64decode(a["artifact_b64"])) for a in artifacts
-    )
+    artifact_bytes_total = sum(len(base64.b64decode(a["artifact_b64"])) for a in artifacts)
 
     used = admission.measured_usage(conn)["database_bytes"]
     conn.rollback()  # end the read-only measurement transaction cleanly
@@ -467,9 +467,7 @@ def publish_training_results(
         conn.rollback()
         # the server rolled back; purge OUR OWN batch - no stranded staging rows
         with conn.cursor() as cur:
-            cur.execute(
-                "delete from publication_staging.lines where batch_id = %s", (batch_id,)
-            )
+            cur.execute("delete from publication_staging.lines where batch_id = %s", (batch_id,))
             cur.execute(
                 "delete from publication_staging.artifacts where batch_id = %s",
                 (batch_id,),
@@ -534,7 +532,9 @@ def write_output(conn, runs: pd.DataFrame, lines: pd.DataFrame) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Train and atomically publish the locked model suite")
+    parser = argparse.ArgumentParser(
+        description="Train and atomically publish the locked model suite"
+    )
     parser.add_argument(
         "--allow-dirty",
         action="store_true",
@@ -566,9 +566,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_id, "hist_gradient_boosting", models["hist_gradient_boosting"], FEATURES
             ),
         ]
-        published = publish_training_results(
-            conn, runs, lines, artifacts, provenance, periods
-        )
+        published = publish_training_results(conn, runs, lines, artifacts, provenance, periods)
 
     print(runs[["model_name", "wmape_train", "wmape_test"]].round(2).to_string(index=False))
     print(

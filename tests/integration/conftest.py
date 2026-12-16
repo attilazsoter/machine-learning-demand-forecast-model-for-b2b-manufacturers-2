@@ -497,10 +497,10 @@ def serving_warehouse(conninfo, fixture_files, tmp_path_factory):
         snapshot, tmp_path_factory.mktemp("clean-repo")
     )
 
-    def rebuild(selector: str = "int_active_model_run+") -> str:
+    def rebuild(selector: str = "int_active_model_run+ rpt_registry_state") -> str:
         """Coordinated rebuild: the selector covers the active-identity
-        selection, both comparative reporting chains and the production mart,
-        in dbt's dependency order."""
+        selection, both comparative reporting chains, the production mart and
+        the registry-state reporting mart, in dbt's dependency order."""
         return _run_dbt(profiles_dir, select=selector)
 
     result["rebuild"] = rebuild
@@ -558,6 +558,45 @@ def unpromoted_warehouse(conninfo, fixture_files, tmp_path_factory):
             "autocommit": True,
         }
     )
+    with cleanup.cursor() as cur:
+        cur.execute(f'drop database if exists "{dbname}" with (force)')
+    cleanup.close()
+
+
+@pytest.fixture(scope="function")
+def boundary_warehouse(conninfo, fixture_files, tmp_path_factory):
+    """A FUNCTION-scoped disposable database for the degradation-threshold
+    boundary test: the test deliberately adjusts a registered metric (the
+    monitoring surface's documented input), which must never leak into the
+    shared session warehouses. Fresh database, provisioned and dropped per
+    test - order-independent by construction."""
+    base = {k: v for k, v in conninfo.items() if k != "dbname"}
+    admin = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
+    dbname = f"df_it_{uuid.uuid4().hex[:8]}"
+    with admin.cursor() as cur:
+        cur.execute(f'create database "{dbname}"')
+    admin.close()
+
+    info = {**conninfo, "dbname": dbname}
+    result, profiles_dir = _provision_warehouse(info, fixture_files, tmp_path_factory)
+    result["profiles_dir"] = profiles_dir
+
+    from demand_forecast import train as _train
+
+    conn = psycopg.connect(**result["conninfo"])
+    snapshot = _train.load_snapshot(conn)
+    conn.close()
+    result["clean_provenance"] = _clean_tree_provenance(
+        snapshot, tmp_path_factory.mktemp("clean-repo")
+    )
+
+    def rebuild(selector: str = "int_active_model_run+ rpt_registry_state") -> str:
+        return _run_dbt(profiles_dir, select=selector)
+
+    result["rebuild"] = rebuild
+    yield result
+
+    cleanup = psycopg.connect(**{**base, "dbname": "postgres", "autocommit": True})
     with cleanup.cursor() as cur:
         cur.execute(f'drop database if exists "{dbname}" with (force)')
     cleanup.close()
