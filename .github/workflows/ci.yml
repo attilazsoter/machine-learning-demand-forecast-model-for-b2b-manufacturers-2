@@ -40,10 +40,10 @@ jobs:
       - name: ruff format check
         run: uv run ruff format --check .
 
-  secrets:
-    name: secret scan (gitleaks 8.24.3, checksum-pinned)
+  security:
+    name: security (gitleaks 8.24.3 + dependency audit)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: checkout (full history for the scan)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -58,6 +58,22 @@ jobs:
           tar -xzf gitleaks.tgz gitleaks && chmod +x gitleaks
           ./gitleaks detect --source . --redact
           ./gitleaks detect --no-git --source . --redact
+      - name: dependency audit (pip-audit over the frozen runtime lock)
+        run: |
+          # audits the project's resolved RUNTIME dependencies (dev tools excluded,
+          # matching the established convention); pip-audit runs via uvx (ephemeral,
+          # not a project dependency) and queries the PyPI advisory services
+          uv export --frozen --format requirements-txt --no-hashes --no-dev \
+            --no-emit-project -o audit-requirements.txt
+          # sqlparse 0.5.4 is pinned by dbt-core 1.10; the PYSEC-2026-36xx advisories
+          # are ReDoS in untrusted-SQL parsing paths that dbt does not expose
+          # (it parses its own project SQL). Revisit when dbt allows sqlparse >= 0.6.
+          uvx pip-audit -r audit-requirements.txt --strict \
+            --ignore-vuln PYSEC-2026-3696 \
+            --ignore-vuln PYSEC-2026-3697 \
+            --ignore-vuln PYSEC-2026-3698 \
+            --ignore-vuln PYSEC-2026-3699 \
+            --ignore-vuln PYSEC-2026-3923
 
   tests:
     name: tests (ephemeral postgres 17, sanitized runner)

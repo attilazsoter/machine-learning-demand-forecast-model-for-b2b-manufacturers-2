@@ -122,6 +122,12 @@ psql "$SUPABASE_CONNECTION_STRING" -f scripts/bootstrap_supabase.sql
 
 # 5. docs
 .venv/bin/dbt docs generate --profiles-dir . && .venv/bin/dbt docs serve --profiles-dir .
+
+# 6. local verification (no cloud account needed)
+#    prerequisites: Docker (for the ephemeral postgres:17 container), uv
+#    the runner provisions the warehouse, registry, dbt project and a trained
+#    run from scratch, then executes the full 190-test battery
+bash scripts/run_local_integration_tests.sh
 ```
 
 Credentials are read from environment variables only (`SUPABASE_HOST/PORT/DB/USER/
@@ -184,7 +190,7 @@ local and reproducible).
 
 ## Implemented vs deferred
 
-**Implemented and locally verified (188 tests, ephemeral PostgreSQL 17):** the
+**Implemented and locally verified (190 tests, ephemeral PostgreSQL 17):** the
 full warehouse pipeline; point-in-time feature engineering with leakage tests;
 three-model training with honest baseline comparison; atomic model publication
 with trusted metric validation; the model registry with promotion/rollback/
