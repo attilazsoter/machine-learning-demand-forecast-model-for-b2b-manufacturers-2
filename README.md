@@ -1,5 +1,7 @@
 # Machine-Learning Demand Forecast Model for B2B Manufacturers
 
+[![CI](https://github.com/attilazsoter/machine-learning-demand-forecast-model-for-b2b-manufacturers-2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/attilazsoter/machine-learning-demand-forecast-model-for-b2b-manufacturers-2/actions/workflows/ci.yml?query=branch%3Amain)
+
 **dbt + Supabase feature pipeline and demand forecast** for a manufacturing company with
 2,160 products across 33 categories — built the way a manufacturing FP&A / supply-chain
 team would actually consume it: a governed SQL layer feeding Power BI, with a small,
@@ -137,6 +139,11 @@ every cleaning rule it motivated lives in dbt.
 
 ## Data & license
 
+- The original project code is released under the [MIT License](LICENSE)
+  (Copyright © 2026 Attila Zsoter). The MIT License applies to this
+  repository's original code and documentation only — it does not supersede
+  third-party dependency licenses or the dataset's terms of use described
+  below.
 - Source data: ["Forecasts for Product Demand"](https://www.kaggle.com/datasets/felixzhao/productdemandforecasting)
   (Kaggle, felixzhao) — historical order lines 2011-01 … 2017-01, 1,048,575 rows,
   2,160 products, 33 categories, 4 warehouses. The CSV is **not** committed; it is
@@ -162,9 +169,10 @@ per-job timeouts, concurrency cancellation, and a checksum-pinned gitleaks:
 
 This is **automated verification, not automated deployment**: model deployment
 is a controlled, human-approved registry procedure (promotion with eligibility
-gates and audit), never a pipeline step. The workflow is committed but has not
-been executed remotely in this portfolio's development (all verification is
-local and reproducible).
+gates and audit), never a pipeline step. The workflow has been executed on
+GitHub-hosted runners against commit `a8a8a11` (run #6): **all three jobs
+passed — lint, secret scan, dependency audit, and the full test battery
+(190 passed, 0 failed, 0 skipped, in 136.83 s)**.
 
 ## Model governance & integrity (summary)
 
